@@ -5,8 +5,8 @@ A beautiful, non-blocking Arduino/ESP32-S3 firmware that simulates fireflies usi
 ## Hardware Requirements
 
 - **Microcontroller:** ESP32-S3 (DevKitC / WROOM-1)
-- **LED Channels:** 6 independent channels
-- **GPIO Pins:** 4, 5, 6, 7, 15, 16
+- **LED Channels:** 10 independent channels
+- **GPIO Pins:** 4, 5, 6, 7, 15, 16, 17, 18, 8, 9
 - **Per Channel Circuit:**
   - GPIO → Resistor (220Ω–470Ω) → Parallel [LED (+) and Electrolytic Capacitor (+) 220µF–1000µF] → Common GND
 
@@ -104,11 +104,11 @@ Then open Serial Monitor at 115200 baud to see state transitions and swarm event
 
 ### Swarm Bursts
 - Trigger every 20–45 seconds
-- 3–6 fireflies light up in staggered ripple (150–300 ms apart)
+- 3–10 fireflies light up in staggered ripple (150–300 ms apart)
 - Returns to independent behavior after burst
 
 ### Startup Self-Test
-- Sequential chase across all 6 LEDs
+- Sequential chase across all 10 LEDs
 - 200 ms charge per LED
 - Visual confirmation that all channels and capacitors work
 

@@ -21,8 +21,8 @@
 // ============================================================================
 
 // LED pin assignments (safe GPIOs for ESP32-S3)
-const uint8_t LED_PINS[6] = {4, 5, 6, 7, 15, 16};
-const uint8_t NUM_LEDS = 6;
+const uint8_t LED_PINS[10] = {4, 5, 6, 7, 15, 16, 17, 18, 8, 9};
+const uint8_t NUM_LEDS = 10;
 
 // Pulse/charge duration range (milliseconds)
 const uint16_t CHARGE_MIN_MS = 120;
@@ -41,7 +41,7 @@ const uint16_t DOUBLE_BLINK_GAP_MAX_MS = 400;
 const uint16_t SWARM_INTERVAL_MIN_MS = 20000;  // 20 seconds
 const uint16_t SWARM_INTERVAL_MAX_MS = 45000;  // 45 seconds
 const uint8_t SWARM_MIN_FIREFLIES = 3;
-const uint8_t SWARM_MAX_FIREFLIES = 6;
+const uint8_t SWARM_MAX_FIREFLIES = 10;  // Updated for 10 LEDs
 const uint16_t SWARM_STAGGER_MIN_MS = 150;
 const uint16_t SWARM_STAGGER_MAX_MS = 300;
 
@@ -87,9 +87,9 @@ Firefly fireflies[NUM_LEDS];
 bool swarmActive = false;
 unsigned long swarmStartTime = 0;
 unsigned long nextSwarmTime = 0;
-uint8_t swarmFireflies[6];  // indices of fireflies in this burst
+uint8_t swarmFireflies[10];  // indices of fireflies in this burst (max 10)
 uint8_t swarmCount = 0;
-unsigned long swarmStaggerDelays[6];
+unsigned long swarmStaggerDelays[10];
 
 // ============================================================================
 // UTILITY FUNCTIONS
