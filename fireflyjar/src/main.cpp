@@ -27,10 +27,12 @@ const uint8_t NUM_LEDS = 10;
 // Pulse/charge duration range (milliseconds)
 const uint16_t CHARGE_MIN_MS = 150;
 const uint16_t CHARGE_MAX_MS = 400;
+const uint8_t CHARGE_VARIATION_PERCENT = 15;  // Randomize ±15% to mask RC differences
 
 // Idle rest duration between flashes (milliseconds)
 const uint16_t IDLE_MIN_MS = 2000;
 const uint16_t IDLE_MAX_MS = 6000;
+const uint8_t IDLE_VARIATION_PERCENT = 20;  // Randomize ±20%
 
 // Double-blink probability and timing
 const uint8_t DOUBLE_BLINK_PROBABILITY = 10;  // percentage (0-100)
@@ -105,6 +107,24 @@ uint16_t randomRange(uint16_t min, uint16_t max) {
 }
 
 /**
+ * Apply random variation to a base value to mask RC constant differences
+ * Adds ±variation_percent to the value
+ */
+uint16_t varyTiming(uint16_t baseValue, uint8_t variationPercent) {
+  if (variationPercent == 0) return baseValue;
+  
+  int32_t variation = (baseValue * variationPercent) / 100;
+  int32_t randomOffset = (esp_random() % (2 * variation + 1)) - variation;
+  int32_t result = baseValue + randomOffset;
+  
+  // Clamp to reasonable bounds
+  if (result < 10) result = 10;  // Minimum 10ms
+  if (result > 65535) result = 65535;
+  
+  return (uint16_t)result;
+}
+
+/**
  * Set pin to CHARGE state (OUTPUT, HIGH)
  */
 void setPinCharge(uint8_t pin) {
@@ -127,8 +147,14 @@ void initFirefly(uint8_t index) {
   fireflies[index].pin = LED_PINS[index];
   fireflies[index].state = IDLE;
   fireflies[index].stateStartTime = millis();
-  fireflies[index].chargeDuration = randomRange(CHARGE_MIN_MS, CHARGE_MAX_MS);
-  fireflies[index].idleDuration = randomRange(IDLE_MIN_MS, IDLE_MAX_MS);
+  
+  // Apply variation to mask RC constant differences from mixed components
+  uint16_t baseCharge = randomRange(CHARGE_MIN_MS, CHARGE_MAX_MS);
+  fireflies[index].chargeDuration = varyTiming(baseCharge, CHARGE_VARIATION_PERCENT);
+  
+  uint16_t baseIdle = randomRange(IDLE_MIN_MS, IDLE_MAX_MS);
+  fireflies[index].idleDuration = varyTiming(baseIdle, IDLE_VARIATION_PERCENT);
+  
   fireflies[index].willDoubleBlink = (esp_random() % 100) < DOUBLE_BLINK_PROBABILITY;
   fireflies[index].doubleBlinkGap = randomRange(DOUBLE_BLINK_GAP_MIN_MS, DOUBLE_BLINK_GAP_MAX_MS);
   
@@ -310,7 +336,9 @@ void updateFirefly(uint8_t index) {
         } else {
           fly.state = IDLE;
           fly.stateStartTime = now;
-          fly.idleDuration = randomRange(IDLE_MIN_MS, IDLE_MAX_MS);
+          // Apply variation to idle duration
+          uint16_t baseIdle = randomRange(IDLE_MIN_MS, IDLE_MAX_MS);
+          fly.idleDuration = varyTiming(baseIdle, IDLE_VARIATION_PERCENT);
           fly.willDoubleBlink = (esp_random() % 100) < DOUBLE_BLINK_PROBABILITY;
         }
       }
