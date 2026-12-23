@@ -25,25 +25,25 @@ const uint8_t LED_PINS[10] = {4, 5, 6, 7, 15, 16, 17, 18, 8, 9};
 const uint8_t NUM_LEDS = 10;
 
 // Pulse/charge duration range (milliseconds)
-const uint16_t CHARGE_MIN_MS = 120;
-const uint16_t CHARGE_MAX_MS = 350;
+const uint16_t CHARGE_MIN_MS = 150;
+const uint16_t CHARGE_MAX_MS = 400;
 
 // Idle rest duration between flashes (milliseconds)
-const uint16_t IDLE_MIN_MS = 1500;
+const uint16_t IDLE_MIN_MS = 2000;
 const uint16_t IDLE_MAX_MS = 6000;
 
 // Double-blink probability and timing
-const uint8_t DOUBLE_BLINK_PROBABILITY = 20;  // percentage (0-100)
-const uint16_t DOUBLE_BLINK_GAP_MIN_MS = 250;
-const uint16_t DOUBLE_BLINK_GAP_MAX_MS = 400;
+const uint8_t DOUBLE_BLINK_PROBABILITY = 10;  // percentage (0-100)
+const uint16_t DOUBLE_BLINK_GAP_MIN_MS = 300;
+const uint16_t DOUBLE_BLINK_GAP_MAX_MS = 500;
 
 // Swarm burst event timing
-const uint16_t SWARM_INTERVAL_MIN_MS = 20000;  // 20 seconds
-const uint16_t SWARM_INTERVAL_MAX_MS = 45000;  // 45 seconds
-const uint8_t SWARM_MIN_FIREFLIES = 3;
+const uint16_t SWARM_INTERVAL_MIN_MS = 40000;  // 40 seconds
+const uint16_t SWARM_INTERVAL_MAX_MS = 50000;  // 50 seconds
+const uint8_t SWARM_MIN_FIREFLIES = 2;
 const uint8_t SWARM_MAX_FIREFLIES = 10;  // Updated for 10 LEDs
-const uint16_t SWARM_STAGGER_MIN_MS = 150;
-const uint16_t SWARM_STAGGER_MAX_MS = 300;
+const uint16_t SWARM_STAGGER_MIN_MS = 200;
+const uint16_t SWARM_STAGGER_MAX_MS = 400;
 
 // Startup self-test timing
 const uint16_t SELFTEST_CHARGE_MS = 200;
