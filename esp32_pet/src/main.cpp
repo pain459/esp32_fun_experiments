@@ -68,7 +68,20 @@
 #define WAKE_BLINK_MS        300   // heavy eyelids -> groggy blink -> full awake
 #define WAKE_BLINK_HOLD_MS    80   // crisp blink hold at 2px
 #define WAKING_DURATION_MS  (WAKE_STIR_MS + WAKE_HEAVY_MS + WAKE_BLINK_MS)
-#define SLEEP_DROOP_MS         2500  // droopy-eyelid -> closed transition length
+#define SLEEP_DROOP_MS         600   // smooth entry: half-closed -> heavy blink -> sink
+#define SLEEP_BREATH_MS       4000   // one full breathing cycle (sine, ~4s)
+#define SLEEP_BREATH_LIFT_PX      2  // face lift on inhale (1-2px)
+#define SLEEP_LID_DROP_PX         5  // sleeping lids rest BELOW the awake centre line
+#define SLEEP_LID_SAG_PX          2  // lid bow depth (heavy downward rest)
+#define SLEEP_MICRO_MIN_MS     8000  // random micro-movement scheduling range
+#define SLEEP_MICRO_MAX_MS    15000
+#define REM_TWITCH_MS          200   // tiny eye-twitch flutter duration (150-250)
+#define SLEEP_SHIFT_PX            3  // cozy head-shift drift distance (2-3px)
+#define SLEEP_SHIFT_HOLD_MS    2000  // head-shift hold at the offset
+#define SLEEP_SHIFT_EASE_MS     600  // head-shift ease in/out duration
+#define DREAM_FLICKER_MS      1000   // happy dream flicker duration (~1s)
+#define ZZZ_CYCLE_MS           900   // stagger phase between the three zzz chars
+#define ZZZ_RISE_MS           4000   // lifetime of one zzz character
 
 // ---- Animation timing (ms) ----
 #define BLINK_MIN_MS          2500  // blink scheduling range
@@ -78,8 +91,6 @@
 #define LOOK_MIN_MS           1500  // idle eye-shift scheduling range
 #define LOOK_MAX_MS           4000
 #define LOOK_STEP_PX             1  // px/frame the gaze eases toward target
-#define ZZZ_STEP_MS           900   // zzz character spawn interval
-#define ZZZ_LIFETIME_MS       4000  // how long a zzz character lives
 #define HAPPY_SOUND_COOLDOWN_MS 800  // min gap between happy tones (anti-spam)
 
 // ---- Touch ----
@@ -115,6 +126,13 @@ uint32_t   blinkUntilMs   = 0;
 int8_t     gazeDx = 0, gazeDy = 0;
 int8_t     gazeTargetX = 0, gazeTargetY = 0;
 uint32_t   nextLookMs     = 0;
+
+// Sleep micro-movement state (twitch / head shift / dream flicker)
+uint32_t   sleepMicroNextMs = 0;   // when the next micro-movement fires
+uint32_t   sleepMicroStartMs = 0;  // when the active micro-movement began
+uint8_t    sleepMicroKind   = 0;   // 0=none 1=REM twitch 2=head shift 3=dream flicker
+int8_t     sleepMicroDir    = 1;   // head-shift direction
+bool       sleepMicroArmed  = false;
 
 Sound      sound(PIN_BUZZER);
 U8G2_SSD1306_128X64_NONAME_F_HW_I2C oled(U8G2_R0, U8X8_PIN_NONE, PIN_OLED_SCL, PIN_OLED_SDA);
@@ -303,6 +321,20 @@ void maskBox(int x, int y, int w, int h) {
     oled.setDrawColor(1);
 }
 
+// Sleeping closed lid: a thick (2px) rounded capsule arc at the FULL eye width,
+// bowed gently downward (resting lid) — or curled up (dream flicker). The curve
+// is a shallow parabola: sag > 0 bows the middle DOWN (deep-sleep rest); sag < 0
+// lifts the middle (hint of a sleep-smile). Smooth, animatable, no bitmaps.
+void drawSleepLid(int cx, int cy, int sag) {
+    oled.setDrawColor(1);
+    const int half = EYE_W / 2;
+    for (int i = -half; i <= half; ++i) {
+        float n = (float)i / (float)half;                 // -1..1
+        int y = cy + (int)(sag * (1.0f - n * n));         // parabola, max at centre
+        oled.drawVLine(cx + i, y, 2);
+    }
+}
+
 // Organic smile mask: a black filled circle (slightly wider than the eye) centred
 // horizontally on the eye, sliding UP from below the bottom edge to carve the
 // lower ~40% into a soft smiling crescent. prog 0..1 (eased). The full white
@@ -364,6 +396,10 @@ void renderFace(uint32_t now) {
     int     eyeScalePct = 100;   // 100 = normal; >100 = surprised (scaled up)
     int     sighDip   = 0;       // disappointed heavy-sigh dip
     int     wakeEyePx = -1;      // >=0: override eye height in px (WAKING stirring)
+    bool    sleepLids  = false;  // draw bowed resting sleep-lids instead of eyes
+    int     lidSag     = SLEEP_LID_SAG_PX;   // sleep lid bow (sag >0 down, <0 dream curl)
+    int     lidFlutter = 0;      // REM twitch 1px flutter on the closed lids
+    bool    sleepExhale = false; // breath phase: exhale -> sighing oval mouth
     bool    showZ     = false;
 
     switch (state) {
@@ -422,12 +458,85 @@ void renderFace(uint32_t now) {
     }
 
     case SLEEP: {
-        // Smooth droop: ease openness 1 -> 0 over SLEEP_DROOP_MS, then closed.
         uint32_t t = now - stateEnterMs;
-        openness = (t >= SLEEP_DROOP_MS) ? 0.0f
-                                         : 1.0f - (float)t / SLEEP_DROOP_MS;
         dx = 0; dy = 0;
-        showZ = true;
+        // Arm micro-movement scheduling on entry (fires every 8-15 s).
+        if (!sleepMicroArmed) {
+            sleepMicroArmed   = true;
+            sleepMicroKind    = 0;
+            sleepMicroNextMs  = now + randRange(SLEEP_MICRO_MIN_MS, SLEEP_MICRO_MAX_MS);
+        }
+
+        if (t < SLEEP_DROOP_MS) {
+            // Smooth entry: half-closed -> heavy blink (2px hold) -> sink into
+            // the closed sleeping curve. No zzz yet — it starts after settling.
+            uint32_t half = SLEEP_DROOP_MS / 2;
+            if (t < half) {
+                openness = 1.0f - easeInOut((float)t / (float)half);
+            } else {
+                openness = 2.0f / (float)EYE_H;   // heavy blink: 2px line
+                dy += (int)(2.0f * easeInOut((float)(t - half) / (float)half));  // sink
+            }
+            break;
+        }
+
+        // ---- Deep sleep: breathing + micro-movements + closed lids ----
+        sleepLids = true;
+        showZ    = true;
+
+        // Rhythmic breathing (~4 s sine): inhale lifts the face 1-2px and
+        // relaxes; exhale settles back down.
+        float breath = sinf((float)(t - SLEEP_DROOP_MS) * 2 * PI / (float)SLEEP_BREATH_MS);
+        dy -= (int)(SLEEP_BREATH_LIFT_PX * (breath * 0.5f + 0.5f));  // 0..LIFT up
+        sleepExhale = (breath <= 0.0f);   // exhale -> tiny sighing oval mouth
+
+        // Natural micro-movements so it never feels frozen (eyes stay closed).
+        if (sleepMicroKind == 0 && (int32_t)(now - sleepMicroNextMs) >= 0) {
+            sleepMicroKind    = 1 + (uint8_t)(rand() % 3);
+            sleepMicroStartMs = now;
+            sleepMicroDir     = (rand() % 2) ? 1 : -1;
+        }
+        if (sleepMicroKind != 0) {
+            uint32_t mt = now - sleepMicroStartMs;
+            switch (sleepMicroKind) {
+            case 1: {   // REM twitch: quick 1px vertical flutter on the lids.
+                if (mt < REM_TWITCH_MS) {
+                    lidFlutter = ((mt / 40) % 2) ? 1 : -1;
+                } else {
+                    sleepMicroKind   = 0;
+                    sleepMicroNextMs = now + randRange(SLEEP_MICRO_MIN_MS, SLEEP_MICRO_MAX_MS);
+                }
+                break;
+            }
+            case 2: {   // Cozy head shift: ease 2-3px aside, hold, ease back.
+                int off = 0;
+                uint32_t total = 2 * SLEEP_SHIFT_EASE_MS + SLEEP_SHIFT_HOLD_MS;
+                if (mt < SLEEP_SHIFT_EASE_MS) {
+                    off = (int)(SLEEP_SHIFT_PX * easeInOut((float)mt / (float)SLEEP_SHIFT_EASE_MS));
+                } else if (mt < SLEEP_SHIFT_EASE_MS + SLEEP_SHIFT_HOLD_MS) {
+                    off = SLEEP_SHIFT_PX;
+                } else if (mt < total) {
+                    off = (int)(SLEEP_SHIFT_PX * easeInOut(1.0f -
+                          (float)(mt - SLEEP_SHIFT_EASE_MS - SLEEP_SHIFT_HOLD_MS) /
+                          (float)SLEEP_SHIFT_EASE_MS));
+                } else {
+                    sleepMicroKind   = 0;
+                    sleepMicroNextMs = now + randRange(SLEEP_MICRO_MIN_MS, SLEEP_MICRO_MAX_MS);
+                }
+                dx += sleepMicroDir * off;
+                break;
+            }
+            default: {  // Happy dream flicker: curl lids upward (sleep smile).
+                if (mt < DREAM_FLICKER_MS) {
+                    lidSag = -SLEEP_LID_SAG_PX;   // curl up, hint of a smile
+                } else {
+                    sleepMicroKind   = 0;
+                    sleepMicroNextMs = now + randRange(SLEEP_MICRO_MIN_MS, SLEEP_MICRO_MAX_MS);
+                }
+                break;
+            }
+            }
+        }
         break;
     }
 
@@ -478,7 +587,14 @@ void renderFace(uint32_t now) {
     const int eLr = rxC - w / 2, eRr = rxC + w / 2;   // right eye edges
     const int eT  = cyE - h / 2;                       // eye top
 
-    if (wakeEyePx >= 0) {
+    if (sleepLids) {
+        // Expressive sleeping lids: thick bowed capsules (same width/spacing as
+        // awake eyes), resting BELOW the awake centre line. Breath lifts them;
+        // REM twitch flutters them 1px; dream flicker curls them up.
+        const int lidY = cyE + SLEEP_LID_DROP_PX + lidFlutter;
+        drawSleepLid(lxC, lidY, lidSag);
+        drawSleepLid(rxC, lidY, lidSag);
+    } else if (wakeEyePx >= 0) {
         // WAKING stirring: flat closed eye lines at a custom pixel height.
         oled.setDrawColor(1);
         oled.drawBox(lxC - EYE_W / 2, cyE, EYE_W, wakeEyePx);
@@ -537,7 +653,18 @@ void renderFace(uint32_t now) {
     } else if (state == WAKING) {
         oled.setDrawColor(1); oled.drawCircle(MOUTH_CX, MOUTH_Y, 3); // hollow circle (o)
     } else if (state == SLEEP) {
-        oled.setDrawColor(1); oled.drawBox(MOUTH_CX - 3, MOUTH_Y + 2, 6, 2); // tiny relaxed
+        // Breath-synced sleeping mouth: moves with the face (dy). Inhale = tiny
+        // relaxed dot; exhale = tiny soft hollow oval (quiet sigh/snore). During
+        // a dream flicker the lids are curled up -> gently curve the mouth up.
+        const int my = MOUTH_Y + dy;
+        oled.setDrawColor(1);
+        if (lidSag < 0) {
+            drawSmileMouth(MOUTH_CX, my);                    // happy dream flicker
+        } else if (sleepExhale) {
+            oled.drawEllipse(MOUTH_CX - 3, my, 6, 4);        // tiny hollow oval (sigh)
+        } else {
+            oled.drawBox(MOUTH_CX - 2, my + 2, 4, 2);        // tiny relaxed dot/dash
+        }
     } else {
         oled.setDrawColor(1); oled.drawBox(MOUTH_CX - 5, MOUTH_Y, 10, 2);    // dash
     }
@@ -581,23 +708,28 @@ void drawMouthRage(uint32_t now) {
     for (int i = 1; i < 4; ++i) oled.drawVLine(bx + i * bw / 4, by + 1, bh - 2);
 }
 
-// Floating z/Z characters drifting up + outward from the side of the face.
+// Floating staggered zzz: three z characters emerge one after another from the
+// top-right corner of the sleeping face. They GROW (small z -> medium z -> big
+// Z) as they rise along a gentle diagonal path with a subtle left-right sinus
+// sway (drifting smoke), evenly phase-staggered for a continuous flowing rhythm,
+// and vanish smoothly near the top edge. Pure millis() animation, looping.
 void drawZzz(uint32_t now) {
     oled.setDrawColor(1);
-    oled.setFont(u8g2_font_6x10_tf);
-    for (int i = 0; i < 4; ++i) {
-        // Each character spawns ZZZ_STEP_MS apart; staggered so they form a trail.
-        uint32_t birth = now - (uint32_t)i * ZZZ_STEP_MS;
-        uint32_t age   = now - birth;
-        if (age > ZZZ_LIFETIME_MS) continue;
-        float prog = (float)age / (float)ZZZ_LIFETIME_MS;     // 0..1
-        int x = 92 + (int)(10.0f * prog);                     // drift outward
-        int y = 30 - (int)(24.0f * prog);                     // drift upward
-        // Bigger Z as they rise (grow with the trail).
-        if (prog < 0.33)      oled.drawStr(x, y, "z");
-        else if (prog < 0.66) oled.drawStr(x, y, "Z");
-        else                  oled.drawStr(x, y, "Z");
+    const uint32_t cycle = 3 * ZZZ_RISE_MS;   // full three-character trail loop
+    for (int i = 0; i < 3; ++i) {
+        // Evenly staggered births (ZZZ_CYCLE_MS apart), wrapping forever.
+        uint32_t phase = ((uint32_t)now + (uint32_t)(i * ZZZ_CYCLE_MS)) % cycle;
+        float prog = (float)phase / (float)ZZZ_RISE_MS;   // 0..1 over one life
+        if (prog > 0.88f) continue;                       // smooth vanish near top
+        // Gentle diagonal upward path + subtle sideways sway.
+        int x = 94 + (int)(12.0f * prog) + (int)(2.0f * sinf(prog * 3.0f * PI));
+        int y = 34 - (int)(28.0f * prog);
+        // Grow with the rise: small z -> medium z -> big Z.
+        if (prog < 0.34f)      { oled.setFont(u8g2_font_4x6_tf);  oled.drawStr(x, y, "z"); }
+        else if (prog < 0.67f) { oled.setFont(u8g2_font_6x10_tf); oled.drawStr(x, y, "z"); }
+        else                   { oled.setFont(u8g2_font_9x15B_tf); oled.drawStr(x, y, "Z"); }
     }
+    oled.setFont(u8g2_font_6x10_tf);   // restore default font
 }
 
 // =============================================================================

@@ -74,8 +74,15 @@ large eye footprint across every emotion** so the face stays cohesive.
   `HAPPY_HOLD_MS`) + a smile mouth + gentle bounce; trill (cooldown-limited).
   Resets timers/counters. Returns to IDLE by sliding the circle back down
   (`HAPPY_EXIT_MS`) + flattening the mouth.
-- **SLEEP** — after `SLEEP_TIMEOUT_MS` (3 min): eyes droop closed + floating
-  `z`/`Z` drifting up & outward. Silent.
+- **SLEEP** — after `SLEEP_TIMEOUT_MS` (3 min): an expressive, living sleep.
+  Smooth entry (`SLEEP_DROOP_MS` 600ms: half-closed → heavy blink → sink),
+  then thick **bowed resting lids** (`˘ ˘`, same eye footprint, below the
+  awake centre line) driven by a **~4s sine breathing loop** (face lifts 1–2px
+  on inhale; mouth syncs: relaxed dot on inhale → tiny hollow sigh-oval on
+  exhale). Random **micro-movements** every 8–15s: REM twitch (1px lid
+  flutter), cozy head shift (3px eased drift + hold + ease back), happy dream
+  flicker (lids curl up + smile ~1s). Three **staggered growing zzz** (small
+  z → medium z → big Z) drift up-right with sinus sway and fade near the top.
 - **WAKING** — touch while asleep: a smooth multi-stage organic wake —
   **stirring** (closed lines nudge up + expand, `WAKE_STIR_MS`) → **heavy
   eyelids** (grow + top-45% mask, `WAKE_HEAVY_MS`) → **groggy blink** (crisp
