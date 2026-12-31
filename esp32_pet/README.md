@@ -68,13 +68,18 @@ large eye footprint across every emotion** so the face stays cohesive.
   Touch → HAPPY. Ignored → RAGE.
 - **RAGE** — steep/lower furrow masks cutting ~half the eye + **gritting-teeth
   mouth** + rapid horizontal shake. Ignored → SLEEP (gives up).
-- **HAPPY** — any fresh touch: eyes morph into smooth upward crescents (`^ ^`)
-  + a smile + a gentle bounce; trill (cooldown-limited). Resets timers/counters.
-  Returns to IDLE via a contented settle.
+- **HAPPY** — any fresh touch: keeps the **full white rounded-rect eyes** and
+  animates a **black cheek-push circle** sliding up from below to carve a soft
+  smiling crescent (organic smile, eased over `HAPPY_ENTER_MS`, held
+  `HAPPY_HOLD_MS`) + a smile mouth + gentle bounce; trill (cooldown-limited).
+  Resets timers/counters. Returns to IDLE by sliding the circle back down
+  (`HAPPY_EXIT_MS`) + flattening the mouth.
 - **SLEEP** — after `SLEEP_TIMEOUT_MS` (3 min): eyes droop closed + floating
   `z`/`Z` drifting up & outward. Silent.
-- **WAKING** — touch while asleep: **surprised** scaled-up eyes shifted higher
-  + hollow-circle mouth + wake chirp, then brief HAPPY → IDLE.
+- **WAKING** — touch while asleep: a smooth multi-stage organic wake —
+  **stirring** (closed lines nudge up + expand, `WAKE_STIR_MS`) → **heavy
+  eyelids** (grow + top-45% mask, `WAKE_HEAVY_MS`) → **groggy blink** (crisp
+  2px blink, hold `WAKE_BLINK_HOLD_MS`, then full open) → HAPPY. Zzz stops on touch.
 
 Expressions use the guide's **black-triangle-mask** technique: draw the white
 rounded-rect eye first, then slice eyelids with black triangles/rects — crisp at

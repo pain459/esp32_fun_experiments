@@ -47,6 +47,7 @@
 #define ANGRY_SHAKE_PX     2   // angry/rage horizontal shake amplitude
 #define RAGE_SHAKE_PX      2   // rage rapid shake amplitude
 #define SURPRISE_SCALE     20  // surprised eye scale-up percent
+#define HAPPY_BOUNCE_PX    2   // happy organic-smile vertical bounce amplitude
 
 // ---- State-machine timing (ms) ----
 #define SLEEP_TIMEOUT_MS     180000  // inactivity -> SLEEP (3 min)
@@ -57,10 +58,16 @@
 #define DISAPPOINTED_HOLD_MS   8000  // DISAPPOINTED ignored -> ANGRY
 #define ANGRY_HOLD_MS          8000  // ANGRY ignored -> RAGE
 #define RAGE_HOLD_MS           8000  // RAGE ignored -> SLEEP (gives up)
-#define HAPPY_DURATION_MS      2500  // HAPPY lasts this long, then -> IDLE
-#define HAPPY_SETTLE_MS         700  // contented squint->open ease after HAPPY
-#define HAPPY_BOUNCE_PX            3  // happy eye bounce amplitude
-#define WAKING_DURATION_MS     1000  // WAKING eye-opening animation length
+#define HAPPY_ENTER_MS        400   // organic smile mask slides in (ease)
+#define HAPPY_HOLD_MS        1500   // smile holds
+#define HAPPY_EXIT_MS        350    // smile mask slides back out (ease)
+#define HAPPY_DURATION_MS   (HAPPY_ENTER_MS + HAPPY_HOLD_MS)  // time in HAPPY
+#define HAPPY_SETTLE_MS      HAPPY_EXIT_MS                    // slide-back window in IDLE
+#define WAKE_STIR_MS         250   // deep sleep -> stirring
+#define WAKE_HEAVY_MS        450   // stirring -> heavy eyelids
+#define WAKE_BLINK_MS        300   // heavy eyelids -> groggy blink -> full awake
+#define WAKE_BLINK_HOLD_MS    80   // crisp blink hold at 2px
+#define WAKING_DURATION_MS  (WAKE_STIR_MS + WAKE_HEAVY_MS + WAKE_BLINK_MS)
 #define SLEEP_DROOP_MS         2500  // droopy-eyelid -> closed transition length
 
 // ---- Animation timing (ms) ----
@@ -122,6 +129,13 @@ static void scheduleWantPlay(uint32_t now) {
 static void enterState(PetState s, uint32_t now) {
     state = s;
     stateEnterMs = now;
+}
+
+// Ease-in/ease-out (smoothstep-style) for t in 0..1 — used for organic transitions.
+static float easeInOut(float t) {
+    if (t <= 0) return 0;
+    if (t >= 1) return 1;
+    return t < 0.5f ? 2 * t * t : 1 - pow(-2 * t + 2, 2) / 2;
 }
 
 // =============================================================================
@@ -289,19 +303,18 @@ void maskBox(int x, int y, int w, int h) {
     oled.setDrawColor(1);
 }
 
-// Smooth upward crescent happy-squint eye (peak up at cy). A thin circular arc,
-// so it reads as a natural happy squint rather than a fully-closed lid.
-void drawHappyArcEye(int cx, int cy) {
+// Organic smile mask: a black filled circle (slightly wider than the eye) centred
+// horizontally on the eye, sliding UP from below the bottom edge to carve the
+// lower ~40% into a soft smiling crescent. prog 0..1 (eased). The full white
+// rounded-rect eye stays underneath — only the bottom is pushed away.
+void drawHappySmileMask(int cx, int cy, float prog) {
+    if (prog <= 0) return;
+    const int R = (int)(EYE_W * 0.65f);            // slightly wider than the eye
+    const int eB = cy + EYE_H / 2;                 // eye bottom edge
+    const int circleY = eB + R - (int)(easeInOut(prog) * 0.4f * EYE_H);
+    oled.setDrawColor(0);
+    oled.drawDisc(cx, circleY, R);
     oled.setDrawColor(1);
-    const float R = 10.0f;      // arc radius (bigger = gentler, more natural curve)
-    const float aMax = 0.75f;   // arc half-angle (~43 deg) -> ~14px wide, gentle
-    const int steps = 40;
-    for (int i = -steps; i <= steps; ++i) {
-        float a = aMax * (float)i / (float)steps;
-        int x = cx + (int)(R * sinf(a));
-        int y = cy + (int)(R * (1.0f - cosf(a)));  // peak at cy, edges curve down
-        oled.drawVLine(x, y - 1, 2);               // thin 2px crescent
-    }
 }
 
 // Smooth smile mouth (∪): middle lowest, corners curve up. Natural, not blobby.
@@ -344,19 +357,21 @@ void renderFace(uint32_t now) {
 
     bool    blinking  = (now < blinkUntilMs);   // within a blink window
     float   openness  = 1.0f;
+    float   topMask   = 0.0f;     // fraction of eye TOP masked (groggy lids)
+    float   smileMask = 0.0f;     // organic smile bottom-carve prog (0..1)
     int     dx = gazeDx, dy = gazeDy;
     int     shakeX    = 0;
     int     eyeScalePct = 100;   // 100 = normal; >100 = surprised (scaled up)
     int     sighDip   = 0;       // disappointed heavy-sigh dip
+    int     wakeEyePx = -1;      // >=0: override eye height in px (WAKING stirring)
     bool    showZ     = false;
 
     switch (state) {
     case IDLE:
-        // Contented settle right after HAPPY: eyes ease open from a squint.
+        // Contented settle: slide the organic smile back out + flatten mouth.
         if (now < settleUntilMs) {
-            uint32_t remain = settleUntilMs - now;
-            float prog = 1.0f - (float)remain / (float)HAPPY_SETTLE_MS;
-            openness = 0.35f + 0.65f * prog;
+            float remain = (float)(settleUntilMs - now) / (float)HAPPY_SETTLE_MS;
+            smileMask = easeInOut(remain);   // 1 -> 0 as the settle completes
         } else if (blinking) {
             openness = 0.08f;   // normal blink: squash to a thin line
         }
@@ -396,10 +411,15 @@ void renderFace(uint32_t now) {
         shakeX = (((now / 45) % 2) != 0) ? RAGE_SHAKE_PX : -RAGE_SHAKE_PX;
         break;
 
-    case HAPPY:
-        // Emoji happy: upward crescents + gentle vertical bounce.
+    case HAPPY: {
+        // Organic smile: slide the black cheek-push circle in (eased), then hold
+        // with a gentle vertical bounce. Full white eyes stay underneath.
+        uint32_t t = now - stateEnterMs;
+        smileMask = (t >= HAPPY_ENTER_MS) ? 1.0f
+                                          : easeInOut((float)t / (float)HAPPY_ENTER_MS);
         dy -= (int)(HAPPY_BOUNCE_PX * (sinf(now * 2 * PI / 250.0f) * 0.5f + 0.5f));
         break;
+    }
 
     case SLEEP: {
         // Smooth droop: ease openness 1 -> 0 over SLEEP_DROOP_MS, then closed.
@@ -412,12 +432,34 @@ void renderFace(uint32_t now) {
     }
 
     case WAKING: {
-        // Surprised wake: scaled-up eyes shifted higher, easing open.
+        // Multi-stage organic wake, all eased + millis-based:
+        //   (1) stir -> (2) heavy eyelids -> (3) groggy blink -> full awake.
         uint32_t t = now - stateEnterMs;
-        openness = (t >= WAKING_DURATION_MS) ? 1.0f
-                                             : (float)t / WAKING_DURATION_MS;
-        dx = 0; dy = -2;
-        eyeScalePct = 100 + SURPRISE_SCALE;
+        dx = 0;
+        if (t < WAKE_STIR_MS) {
+            // (1) Stirring: nudge the flat closed eye lines up 2px, expand 2->4px.
+            float p = easeInOut((float)t / (float)WAKE_STIR_MS);
+            wakeEyePx = 2 + (int)(p * 2);
+            dy = -2;
+        } else if (t < WAKE_STIR_MS + WAKE_HEAVY_MS) {
+            // (2) Heavy eyelids: grow toward full while masking the top 45%.
+            float p = easeInOut((float)(t - WAKE_STIR_MS) / (float)WAKE_HEAVY_MS);
+            openness = (4.0f + p * ((float)EYE_H - 4.0f)) / (float)EYE_H;
+            topMask = 0.45f;
+            dy = -2;
+        } else {
+            // (3) Groggy blink -> full awake: one crisp blink (2px, hold 80ms),
+            //     then open to full tall rounded-rect eyes, top mask removed.
+            uint32_t bt = t - WAKE_STIR_MS - WAKE_HEAVY_MS;
+            if (bt < WAKE_BLINK_HOLD_MS) {
+                openness = 2.0f / (float)EYE_H;   // 2px closed line
+            } else {
+                openness = easeInOut((float)(bt - WAKE_BLINK_HOLD_MS) /
+                                     (float)(WAKE_BLINK_MS - WAKE_BLINK_HOLD_MS));
+            }
+            topMask = 0.0f;
+            dy = 0;
+        }
         break;
     }
     }
@@ -426,7 +468,7 @@ void renderFace(uint32_t now) {
     dx += shakeX;
     dy += sighDip;
 
-    // ---- Eyes + black-triangle masks (consistent footprint; masks slice lids) ----
+    // ---- Eyes (consistent footprint; masks carve the expression) ----
     const int lxC = EYE_LX + dx;
     const int rxC = EYE_RX + dx;
     const int cyE = EYE_CY + dy;
@@ -436,25 +478,40 @@ void renderFace(uint32_t now) {
     const int eLr = rxC - w / 2, eRr = rxC + w / 2;   // right eye edges
     const int eT  = cyE - h / 2;                       // eye top
 
-    if (state == HAPPY) {
-        // Emoji happy: smooth upward crescents (^ ^).
-        drawHappyArcEye(lxC, cyE);
-        drawHappyArcEye(rxC, cyE);
+    if (wakeEyePx >= 0) {
+        // WAKING stirring: flat closed eye lines at a custom pixel height.
+        oled.setDrawColor(1);
+        oled.drawBox(lxC - EYE_W / 2, cyE, EYE_W, wakeEyePx);
+        oled.drawBox(rxC - EYE_W / 2, cyE, EYE_W, wakeEyePx);
+    } else if (state == HAPPY || (state == IDLE && smileMask > 0.0f)) {
+        // Organic smile: FULL white rounded-rect eyes + black cheek-push circle
+        // sliding up from below to carve a soft smiling crescent.
+        drawRoundedEye(lxC, cyE, w, h, openness);
+        drawRoundedEye(rxC, cyE, w, h, openness);
+        drawHappySmileMask(lxC, cyE, smileMask);
+        drawHappySmileMask(rxC, cyE, smileMask);
     } else {
         drawRoundedEye(lxC, cyE, w, h, openness);
         drawRoundedEye(rxC, cyE, w, h, openness);
+
+        // Groggy heavy-lid top mask (WAKING stage 2).
+        if (topMask > 0.0f) {
+            int maskH = (int)(h * topMask);
+            maskBox(eLl, eT, w, maskH);
+            maskBox(eLr, eT, w, maskH);
+        }
 
         const int mw = w / 2;                                    // mask width
         const int mh = (state == RAGE) ? h / 2 : BROW_SLANT + 4;  // mask height
 
         if (state == SAD) {
             // Outer-top corner masks (\ /): droop at the OUTER edges.
-            maskTri(eLl, eT,  eLl + mw, eT,  eLl, eT + mh);   // left eye, top-left
-            maskTri(eRr, eT,  eRr - mw, eT,  eRr, eT + mh);   // right eye, top-right
+            maskTri(eLl, eT,  eLl + mw, eT,  eLl, eT + mh);
+            maskTri(eRr, eT,  eRr - mw, eT,  eRr, eT + mh);
         } else if (state == ANGRY || state == RAGE) {
             // Inner-top corner masks (/ \): plunge toward the centre (nose).
-            maskTri(eRl, eT,  eRl - mw, eT,  eRl, eT + mh);   // left eye, inner (top-right)
-            maskTri(eLr, eT,  eLr + mw, eT,  eLr, eT + mh);   // right eye, inner (top-left)
+            maskTri(eRl, eT,  eRl - mw, eT,  eRl, eT + mh);
+            maskTri(eLr, eT,  eLr + mw, eT,  eLr, eT + mh);
         } else if (state == DISAPPOINTED) {
             // Top ~45% flatly masked (heavy half-closed lids).
             int maskH = (int)(h * 0.45f);
@@ -464,8 +521,8 @@ void renderFace(uint32_t now) {
     }
 
     // ---- Mouth ----
-    bool settleSmile = (state == IDLE && now < settleUntilMs);
-    if (state == HAPPY || settleSmile) {
+    bool organicSmile = (state == HAPPY) || (state == IDLE && smileMask > 0.3f);
+    if (organicSmile) {
         drawSmileMouth(MOUTH_CX, MOUTH_Y);                 // small upward smile (u)
     } else if (state == WANT_PLAY) {
         drawMouthWiggle(now);                              // eager wiggly mouth
