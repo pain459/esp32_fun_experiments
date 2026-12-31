@@ -1,0 +1,608 @@
+// =============================================================================
+//  ESP32-PET — non-blocking desk-pet firmware (ESP32-S3)
+//  Finite state machine driven entirely by millis(); no long delay() calls.
+//
+//  States: IDLE / WANT_PLAY / SAD / ANGRY / HAPPY / SLEEP / WAKING.
+//  Face = emoji-style expressions drawn with crisp geometric primitives
+//  (rounded rects, thick arcs, slanted masks) on a pure black background,
+//  with a consistent large eye footprint across every emotion.
+//  Audio = non-blocking LEDC tone sequencer (Sound).
+// =============================================================================
+
+#include <Arduino.h>
+// NOTE: u8g2's font renderer defines macro 'drawLine' — undefine it here so our
+// own drawLine() helper resolves to the member function.
+#include <U8g2lib.h>
+#include <math.h>
+#include "Sound.h"
+
+// =============================================================================
+//  CONFIG — pins, display, and all timing constants (tune here)
+// =============================================================================
+// ---- Hardware pins (40-pin ESP32-S3 board) ----
+#define PIN_TOUCH_PET    4     // TTP223B SIG (HIGH = touched)
+#define PIN_TOUCH_FEED   5
+#define PIN_TOUCH_PLAY   6
+#define PIN_BUZZER      10     // passive buzzer (LEDC tone)
+#define PIN_OLED_SDA     8     // SSD1306 I2C
+#define PIN_OLED_SCL     9
+#define OLED_I2C_ADDR   0x3C   // 0x3D on some modules
+
+// ---- Display geometry / eye footprint (128x64 SSD1306) ----
+// Same footprint + spacing across EVERY emotion so the face stays cohesive.
+// Sized per the expression guide (~20x28, radius 6) for "large" eyes.
+#define SCREEN_W       128
+#define SCREEN_H        64
+#define EYE_W           20     // eye width  (vertically elongated => H > W)
+#define EYE_H           28     // eye height
+#define EYE_R            6     // eye corner radius
+#define EYE_CY          26     // eye vertical centre
+#define EYE_LX          47     // left  eye centre x
+#define EYE_RX          81     // right eye centre x
+#define MOUTH_CX        64     // mouth centre x
+#define MOUTH_Y         50     // mouth vertical position
+
+// ---- Expression geometry ----
+#define BROW_SLANT         6   // sad/angry brow slant depth
+#define ANGRY_SHAKE_PX     2   // angry/rage horizontal shake amplitude
+#define RAGE_SHAKE_PX      2   // rage rapid shake amplitude
+#define SURPRISE_SCALE     20  // surprised eye scale-up percent
+
+// ---- State-machine timing (ms) ----
+#define SLEEP_TIMEOUT_MS     180000  // inactivity -> SLEEP (3 min)
+#define WANT_PLAY_MIN_MS      45000  // earliest random attention-seeking chirp
+#define WANT_PLAY_MAX_MS     120000  // latest
+#define WANT_PLAY_HOLD_MS      8000  // WANT_PLAY ignored this long -> SAD
+#define SAD_HOLD_MS            8000  // SAD ignored this long -> DISAPPOINTED
+#define DISAPPOINTED_HOLD_MS   8000  // DISAPPOINTED ignored -> ANGRY
+#define ANGRY_HOLD_MS          8000  // ANGRY ignored -> RAGE
+#define RAGE_HOLD_MS           8000  // RAGE ignored -> SLEEP (gives up)
+#define HAPPY_DURATION_MS      2500  // HAPPY lasts this long, then -> IDLE
+#define HAPPY_SETTLE_MS         700  // contented squint->open ease after HAPPY
+#define HAPPY_BOUNCE_PX            3  // happy eye bounce amplitude
+#define WAKING_DURATION_MS     1000  // WAKING eye-opening animation length
+#define SLEEP_DROOP_MS         2500  // droopy-eyelid -> closed transition length
+
+// ---- Animation timing (ms) ----
+#define BLINK_MIN_MS          2500  // blink scheduling range
+#define BLINK_MAX_MS          6000
+#define BLINK_DURATION_MS      140  // how long eyes stay squashed
+#define SAD_BLINK_MS          3000  // slow blink while sad
+#define LOOK_MIN_MS           1500  // idle eye-shift scheduling range
+#define LOOK_MAX_MS           4000
+#define LOOK_STEP_PX             1  // px/frame the gaze eases toward target
+#define ZZZ_STEP_MS           900   // zzz character spawn interval
+#define ZZZ_LIFETIME_MS       4000  // how long a zzz character lives
+#define HAPPY_SOUND_COOLDOWN_MS 800  // min gap between happy tones (anti-spam)
+
+// ---- Touch ----
+#define TOUCH_DEBOUNCE_MS      50   // must be stable HIGH this long = fresh touch
+#define TOUCH_REFIRE_MS      1000   // min gap so a HELD touch doesn't re-fire
+
+// =============================================================================
+//  State machine
+// =============================================================================
+enum PetState {
+    IDLE,          // awake default
+    WANT_PLAY,     // attention seeking
+    SAD,           // neglected (outer droop)
+    DISAPPOINTED,  // heavier neglect (half-closed lids)
+    ANGRY,         // grumpy (inner furrow)
+    RAGE,          // steep furrow + shake
+    HAPPY,         // petting response
+    SLEEP,         // dozing
+    WAKING,        // waking (surprised)
+};
+
+PetState   state          = IDLE;
+uint32_t   stateEnterMs   = 0;   // when the current state was entered
+uint32_t   lastInteractMs = 0;   // last touch (drives SLEEP inactivity)
+uint32_t   nextWantPlayMs = 0;   // next random attention-seeking trigger
+uint32_t   happySoundMs   = 0;   // last happy tone (cooldown)
+uint32_t   settleUntilMs  = 0;   // contented settle window after HAPPY
+uint8_t    ignoreCount    = 0;   // consecutive ignored attention prompts
+
+// Blink / gaze / zzz animation state
+uint32_t   nextBlinkMs    = 0;
+uint32_t   blinkUntilMs   = 0;
+int8_t     gazeDx = 0, gazeDy = 0;
+int8_t     gazeTargetX = 0, gazeTargetY = 0;
+uint32_t   nextLookMs     = 0;
+
+Sound      sound(PIN_BUZZER);
+U8G2_SSD1306_128X64_NONAME_F_HW_I2C oled(U8G2_R0, U8X8_PIN_NONE, PIN_OLED_SCL, PIN_OLED_SDA);
+
+// ---- helpers ---------------------------------------------------------------
+static uint32_t randRange(uint32_t lo, uint32_t hi) {
+    return lo + (millis() % (hi - lo + 1));
+}
+static void scheduleWantPlay(uint32_t now) {
+    nextWantPlayMs = now + randRange(WANT_PLAY_MIN_MS, WANT_PLAY_MAX_MS);
+}
+static void enterState(PetState s, uint32_t now) {
+    state = s;
+    stateEnterMs = now;
+}
+
+// =============================================================================
+//  Touch input — debounce + fresh-vs-held edge detection
+// =============================================================================
+struct Pad {
+    uint8_t  pin;
+    bool     lastLevel;
+    uint32_t lastChangeMs;
+    uint32_t lastFireMs;
+};
+Pad pads[] = {
+    {PIN_TOUCH_PET,  false, 0, 0},
+    {PIN_TOUCH_FEED, false, 0, 0},
+    {PIN_TOUCH_PLAY, false, 0, 0},
+};
+
+// Returns true only on a FRESH touch (rising edge, debounced, not held).
+bool pollPad(Pad& p, uint32_t now) {
+    bool level = digitalRead(p.pin) == HIGH;
+    if (level != p.lastLevel) { p.lastChangeMs = now; p.lastLevel = level; }
+    if (level &&
+        now - p.lastChangeMs >= TOUCH_DEBOUNCE_MS &&
+        now - p.lastFireMs   >= TOUCH_REFIRE_MS) {
+        p.lastFireMs = now;
+        return true;   // fresh touch event
+    }
+    return false;
+}
+
+bool anyFreshTouch(uint32_t now) {
+    for (auto& p : pads) if (pollPad(p, now)) return true;
+    return false;
+}
+
+// =============================================================================
+//  Interaction handling — drives state transitions
+// =============================================================================
+void onInteraction(uint32_t now) {
+    lastInteractMs = now;                 // reset inactivity / sleep timer
+    ignoreCount    = 0;                   // clear ignored-prompt counters
+    if (state == SLEEP) {
+        // Waking: pet touched it while asleep -> soft wake chirp + open eyes.
+        enterState(WAKING, now);
+        sound.wakeChirp();
+    } else {
+        // HAPPY from any awake state. Happy tone once, with cooldown.
+        enterState(HAPPY, now);
+        if (now - happySoundMs >= HAPPY_SOUND_COOLDOWN_MS) {
+            happySoundMs = now;
+            sound.happyTone();
+        }
+    }
+}
+
+// =============================================================================
+//  State machine update — all transitions millis()-based, non-blocking
+// =============================================================================
+void updateStateMachine(uint32_t now) {
+    switch (state) {
+    case IDLE:
+        // Inactivity -> SLEEP.
+        if (now - lastInteractMs >= SLEEP_TIMEOUT_MS) {
+            enterState(SLEEP, now);
+        }
+        // Random attention-seeking -> WANT_PLAY.
+        else if ((int32_t)(now - nextWantPlayMs) >= 0) {
+            enterState(WANT_PLAY, now);
+            sound.playfulChirp();
+        }
+        break;
+
+    case WANT_PLAY:
+        // Ignored past the hold timeout -> SAD (play a sigh on entry).
+        // A touch here is handled by onInteraction -> HAPPY.
+        if (now - stateEnterMs >= WANT_PLAY_HOLD_MS) {
+            ignoreCount++;
+            enterState(SAD, now);
+            sound.sigh();
+        }
+        break;
+
+    case SAD:
+        // Still ignored -> deeper neglect (DISAPPOINTED).
+        if (now - stateEnterMs >= SAD_HOLD_MS) {
+            ignoreCount++;
+            enterState(DISAPPOINTED, now);
+        }
+        break;
+
+    case DISAPPOINTED:
+        // Still ignored -> ANGRY (grumpy double-beep on entry).
+        if (now - stateEnterMs >= DISAPPOINTED_HOLD_MS) {
+            ignoreCount++;
+            enterState(ANGRY, now);
+            sound.grumpyBuzz();
+        }
+        break;
+
+    case ANGRY:
+        // Still ignored -> escalate to RAGE.
+        if (now - stateEnterMs >= ANGRY_HOLD_MS) {
+            ignoreCount++;
+            enterState(RAGE, now);
+        }
+        break;
+
+    case RAGE:
+        // Finally ignored -> give up and drift to SLEEP.
+        if (now - stateEnterMs >= RAGE_HOLD_MS) {
+            enterState(SLEEP, now);
+        }
+        break;
+
+    case HAPPY:
+        // A couple of seconds of petting, then smoothly settle back to IDLE.
+        if (now - stateEnterMs >= HAPPY_DURATION_MS) {
+            enterState(IDLE, now);
+            settleUntilMs = now + HAPPY_SETTLE_MS;
+            scheduleWantPlay(now);
+        }
+        break;
+
+    case SLEEP:
+        // Silent + no WANT_PLAY. Touch handled by onInteraction -> WAKING.
+        break;
+
+    case WAKING:
+        // Eyes finished opening -> brief HAPPY (it was petted to wake).
+        if (now - stateEnterMs >= WAKING_DURATION_MS) {
+            enterState(HAPPY, now);
+        }
+        break;
+    }
+}
+
+// =============================================================================
+//  Face primitives — geometric, crisp, consistent eye footprint
+// =============================================================================
+// Rounded-rectangle eye fill at (cx,cy) with size (w,h). openness 0..1 scales
+// height; ~0 -> flat eyelid line. Used as the base for every expression.
+void drawRoundedEye(int cx, int cy, int w, int h, float openness) {
+    int hh = (int)(h * openness);
+    if (hh <= 1) { oled.setDrawColor(1); oled.drawBox(cx - w / 2, cy, w, 2); return; }
+    int r = min(EYE_R, min(w, hh) / 2);
+    int x = cx - w / 2, y = cy - hh / 2;
+    oled.setDrawColor(1);
+    oled.drawBox(x + r, y,     w - 2 * r, hh);
+    oled.drawBox(x,     y + r, w,         hh - 2 * r);
+    oled.drawDisc(x + r,     y + r,     r);
+    oled.drawDisc(x + w - r, y + r,     r);
+    oled.drawDisc(x + r,     y + hh - r, r);
+    oled.drawDisc(x + w - r, y + hh - r, r);
+}
+
+// Black masks (drawn over the white eye to slice eyelids — the guide's trick).
+void maskTri(int x0, int y0, int x1, int y1, int x2, int y2) {
+    oled.setDrawColor(0);
+    oled.drawTriangle(x0, y0, x1, y1, x2, y2);
+    oled.setDrawColor(1);
+}
+void maskBox(int x, int y, int w, int h) {
+    oled.setDrawColor(0);
+    oled.drawBox(x, y, w, h);
+    oled.setDrawColor(1);
+}
+
+// Smooth upward crescent happy-squint eye (peak up at cy). A thin circular arc,
+// so it reads as a natural happy squint rather than a fully-closed lid.
+void drawHappyArcEye(int cx, int cy) {
+    oled.setDrawColor(1);
+    const float R = 10.0f;      // arc radius (bigger = gentler, more natural curve)
+    const float aMax = 0.75f;   // arc half-angle (~43 deg) -> ~14px wide, gentle
+    const int steps = 40;
+    for (int i = -steps; i <= steps; ++i) {
+        float a = aMax * (float)i / (float)steps;
+        int x = cx + (int)(R * sinf(a));
+        int y = cy + (int)(R * (1.0f - cosf(a)));  // peak at cy, edges curve down
+        oled.drawVLine(x, y - 1, 2);               // thin 2px crescent
+    }
+}
+
+// Smooth smile mouth (∪): middle lowest, corners curve up. Natural, not blobby.
+void drawSmileMouth(int cx, int cy) {
+    oled.setDrawColor(1);
+    const float R = 9.0f, aMax = 0.7f;
+    const int steps = 36;
+    for (int i = -steps; i <= steps; ++i) {
+        float a = aMax * (float)i / (float)steps;
+        int x = cx + (int)(R * sinf(a));
+        int y = cy - (int)(R * (1.0f - cosf(a)));  // middle lowest -> smile
+        oled.drawVLine(x, y, 2);
+    }
+}
+
+// Smooth frown mouth (∩): middle highest, corners curve down.
+void drawFrownMouth(int cx, int cy) {
+    oled.setDrawColor(1);
+    const float R = 9.0f, aMax = 0.7f;
+    const int steps = 36;
+    for (int i = -steps; i <= steps; ++i) {
+        float a = aMax * (float)i / (float)steps;
+        int x = cx + (int)(R * sinf(a));
+        int y = cy + (int)(R * (1.0f - cosf(a)));  // middle highest -> frown
+        oled.drawVLine(x, y, 2);
+    }
+}
+
+// =============================================================================
+//  Face rendering — per-state emoji expression, same eye footprint
+// =============================================================================
+// Forward declarations (mouth/zzz helpers defined below).
+void drawMouthWiggle(uint32_t now);
+void drawMouthGrumpy(uint32_t now);
+void drawMouthRage(uint32_t now);
+void drawZzz(uint32_t now);
+
+void renderFace(uint32_t now) {
+    oled.clearBuffer();
+
+    bool    blinking  = (now < blinkUntilMs);   // within a blink window
+    float   openness  = 1.0f;
+    int     dx = gazeDx, dy = gazeDy;
+    int     shakeX    = 0;
+    int     eyeScalePct = 100;   // 100 = normal; >100 = surprised (scaled up)
+    int     sighDip   = 0;       // disappointed heavy-sigh dip
+    bool    showZ     = false;
+
+    switch (state) {
+    case IDLE:
+        // Contented settle right after HAPPY: eyes ease open from a squint.
+        if (now < settleUntilMs) {
+            uint32_t remain = settleUntilMs - now;
+            float prog = 1.0f - (float)remain / (float)HAPPY_SETTLE_MS;
+            openness = 0.35f + 0.65f * prog;
+        } else if (blinking) {
+            openness = 0.08f;   // normal blink: squash to a thin line
+        }
+        break;
+
+    case WANT_PLAY:
+        // Eager/curious: eyes rise in a smooth bounce; wiggly mouth.
+        if (blinking) openness = 0.08f;
+        dy -= (int)(2.0f * (sinf(now * 2 * PI / 300.0f) * 0.5f + 0.5f));
+        break;
+
+    case SAD:
+        // Neglected: outer-top droop masks + slow blink + downward gaze.
+        dy += 2;
+        if ((int32_t)(now - nextBlinkMs) >= 0) {   // slow sad blink
+            blinkUntilMs = now + BLINK_DURATION_MS;
+            nextBlinkMs  = now + SAD_BLINK_MS;
+        }
+        if (blinking) openness = 0.15f;
+        break;
+
+    case DISAPPOINTED: {
+        // Heavy half-closed lids (top mask) + eyes lowered + slow sigh dip.
+        dy += 2;
+        float cyc = sinf(now * 2 * PI / 3000.0f) * 0.5f + 0.5f;  // slow 0..1
+        sighDip = (int)(2.0f * cyc);
+        break;
+    }
+
+    case ANGRY:
+        // Grumpy: inner furrow masks + small horizontal shudder.
+        shakeX = (((now / 60) % 2) != 0) ? ANGRY_SHAKE_PX : -ANGRY_SHAKE_PX;
+        break;
+
+    case RAGE:
+        // Rage: steep furrow masks + rapid horizontal shake.
+        shakeX = (((now / 45) % 2) != 0) ? RAGE_SHAKE_PX : -RAGE_SHAKE_PX;
+        break;
+
+    case HAPPY:
+        // Emoji happy: upward crescents + gentle vertical bounce.
+        dy -= (int)(HAPPY_BOUNCE_PX * (sinf(now * 2 * PI / 250.0f) * 0.5f + 0.5f));
+        break;
+
+    case SLEEP: {
+        // Smooth droop: ease openness 1 -> 0 over SLEEP_DROOP_MS, then closed.
+        uint32_t t = now - stateEnterMs;
+        openness = (t >= SLEEP_DROOP_MS) ? 0.0f
+                                         : 1.0f - (float)t / SLEEP_DROOP_MS;
+        dx = 0; dy = 0;
+        showZ = true;
+        break;
+    }
+
+    case WAKING: {
+        // Surprised wake: scaled-up eyes shifted higher, easing open.
+        uint32_t t = now - stateEnterMs;
+        openness = (t >= WAKING_DURATION_MS) ? 1.0f
+                                             : (float)t / WAKING_DURATION_MS;
+        dx = 0; dy = -2;
+        eyeScalePct = 100 + SURPRISE_SCALE;
+        break;
+    }
+    }
+
+    // Apply shake / sigh offsets to the whole face.
+    dx += shakeX;
+    dy += sighDip;
+
+    // ---- Eyes + black-triangle masks (consistent footprint; masks slice lids) ----
+    const int lxC = EYE_LX + dx;
+    const int rxC = EYE_RX + dx;
+    const int cyE = EYE_CY + dy;
+    const int w = EYE_W * eyeScalePct / 100;
+    const int h = EYE_H * eyeScalePct / 100;
+    const int eLl = lxC - w / 2, eRl = lxC + w / 2;   // left eye edges
+    const int eLr = rxC - w / 2, eRr = rxC + w / 2;   // right eye edges
+    const int eT  = cyE - h / 2;                       // eye top
+
+    if (state == HAPPY) {
+        // Emoji happy: smooth upward crescents (^ ^).
+        drawHappyArcEye(lxC, cyE);
+        drawHappyArcEye(rxC, cyE);
+    } else {
+        drawRoundedEye(lxC, cyE, w, h, openness);
+        drawRoundedEye(rxC, cyE, w, h, openness);
+
+        const int mw = w / 2;                                    // mask width
+        const int mh = (state == RAGE) ? h / 2 : BROW_SLANT + 4;  // mask height
+
+        if (state == SAD) {
+            // Outer-top corner masks (\ /): droop at the OUTER edges.
+            maskTri(eLl, eT,  eLl + mw, eT,  eLl, eT + mh);   // left eye, top-left
+            maskTri(eRr, eT,  eRr - mw, eT,  eRr, eT + mh);   // right eye, top-right
+        } else if (state == ANGRY || state == RAGE) {
+            // Inner-top corner masks (/ \): plunge toward the centre (nose).
+            maskTri(eRl, eT,  eRl - mw, eT,  eRl, eT + mh);   // left eye, inner (top-right)
+            maskTri(eLr, eT,  eLr + mw, eT,  eLr, eT + mh);   // right eye, inner (top-left)
+        } else if (state == DISAPPOINTED) {
+            // Top ~45% flatly masked (heavy half-closed lids).
+            int maskH = (int)(h * 0.45f);
+            maskBox(eLl, eT, w, maskH);
+            maskBox(eLr, eT, w, maskH);
+        }
+    }
+
+    // ---- Mouth ----
+    bool settleSmile = (state == IDLE && now < settleUntilMs);
+    if (state == HAPPY || settleSmile) {
+        drawSmileMouth(MOUTH_CX, MOUTH_Y);                 // small upward smile (u)
+    } else if (state == WANT_PLAY) {
+        drawMouthWiggle(now);                              // eager wiggly mouth
+    } else if (state == SAD) {
+        drawFrownMouth(MOUTH_CX, MOUTH_Y);                 // downward frown (inv)
+    } else if (state == DISAPPOINTED) {
+        oled.setDrawColor(1); oled.drawBox(MOUTH_CX - 3, MOUTH_Y + 3, 6, 2); // tiny flat, lowered
+    } else if (state == ANGRY) {
+        drawMouthGrumpy(now);                              // tight grumpy
+    } else if (state == RAGE) {
+        drawMouthRage(now);                                // gritting teeth
+    } else if (state == WAKING) {
+        oled.setDrawColor(1); oled.drawCircle(MOUTH_CX, MOUTH_Y, 3); // hollow circle (o)
+    } else if (state == SLEEP) {
+        oled.setDrawColor(1); oled.drawBox(MOUTH_CX - 3, MOUTH_Y + 2, 6, 2); // tiny relaxed
+    } else {
+        oled.setDrawColor(1); oled.drawBox(MOUTH_CX - 5, MOUTH_Y, 10, 2);    // dash
+    }
+
+    // ---- Sleeping zzz: floating z/Z drifting up + outward, continuous loop ----
+    if (showZ) drawZzz(now);
+
+    oled.sendBuffer();
+}
+
+// Eager wiggly mouth (WANT_PLAY).
+void drawMouthWiggle(uint32_t now) {
+    oled.setDrawColor(1);
+    int phase = (now / 90) % 4;
+    int x = MOUTH_CX - 6;
+    for (int i = 0; i < 5; ++i) {
+        int dy = ((i + phase) % 2) ? 2 : -2;
+        oled.drawPixel(x, MOUTH_Y + dy);
+        x += 3;
+    }
+}
+
+// Tight grumpy zig-zag mouth (ANGRY).
+void drawMouthGrumpy(uint32_t now) {
+    oled.setDrawColor(1);
+    int phase = (now / 120) % 2;
+    int x = MOUTH_CX - 6;
+    for (int i = 0; i < 5; ++i) {
+        int dy = ((i + phase) % 2) ? 1 : -1;
+        oled.drawPixel(x, MOUTH_Y + dy);
+        x += 3;
+    }
+}
+
+// Gritting-teeth mouth (RAGE): wide hollow rounded box with vertical teeth.
+void drawMouthRage(uint32_t now) {
+    oled.setDrawColor(1);
+    const int bw = 18, bh = 7;
+    const int bx = MOUTH_CX - bw / 2, by = MOUTH_Y - bh / 2;
+    oled.drawFrame(bx, by, bw, bh);
+    for (int i = 1; i < 4; ++i) oled.drawVLine(bx + i * bw / 4, by + 1, bh - 2);
+}
+
+// Floating z/Z characters drifting up + outward from the side of the face.
+void drawZzz(uint32_t now) {
+    oled.setDrawColor(1);
+    oled.setFont(u8g2_font_6x10_tf);
+    for (int i = 0; i < 4; ++i) {
+        // Each character spawns ZZZ_STEP_MS apart; staggered so they form a trail.
+        uint32_t birth = now - (uint32_t)i * ZZZ_STEP_MS;
+        uint32_t age   = now - birth;
+        if (age > ZZZ_LIFETIME_MS) continue;
+        float prog = (float)age / (float)ZZZ_LIFETIME_MS;     // 0..1
+        int x = 92 + (int)(10.0f * prog);                     // drift outward
+        int y = 30 - (int)(24.0f * prog);                     // drift upward
+        // Bigger Z as they rise (grow with the trail).
+        if (prog < 0.33)      oled.drawStr(x, y, "z");
+        else if (prog < 0.66) oled.drawStr(x, y, "Z");
+        else                  oled.drawStr(x, y, "Z");
+    }
+}
+
+// =============================================================================
+//  Blink + gaze animation scheduling
+// =============================================================================
+void updateAnimation(uint32_t now) {
+    bool awake = (state != SLEEP);   // blink/gaze only while awake-ish
+
+    // Schedule blinks while awake (SAD handles its own slow blink).
+    if (awake && state != SAD && state != WAKING && (int32_t)(now - nextBlinkMs) >= 0) {
+        blinkUntilMs = now + BLINK_DURATION_MS;
+        nextBlinkMs  = now + randRange(BLINK_MIN_MS, BLINK_MAX_MS);
+    }
+
+    // Idle gaze shifts only in IDLE (feels alive); ease toward target.
+    if (state == IDLE) {
+        if ((int32_t)(now - nextLookMs) >= 0) {
+            gazeTargetX = (int8_t)((now / 5) % 7) - 3;
+            gazeTargetY = (int8_t)((now / 9) % 5) - 2;
+            nextLookMs  = now + randRange(LOOK_MIN_MS, LOOK_MAX_MS);
+        }
+        if (gazeDx < gazeTargetX) gazeDx += LOOK_STEP_PX; else if (gazeDx > gazeTargetX) gazeDx -= LOOK_STEP_PX;
+        if (gazeDy < gazeTargetY) gazeDy += LOOK_STEP_PX; else if (gazeDy > gazeTargetY) gazeDy -= LOOK_STEP_PX;
+    } else if (state == HAPPY || state == IDLE) {
+        if (gazeDx < 0) gazeDx++; else if (gazeDx > 0) gazeDx--;
+        if (gazeDy < 0) gazeDy++; else if (gazeDy > 0) gazeDy--;
+    }
+}
+
+// =============================================================================
+//  setup / loop
+// =============================================================================
+void setup() {
+    Serial.begin(115200);
+    for (auto& p : pads) pinMode(p.pin, INPUT);
+
+    sound.begin();
+    oled.begin();
+    oled.setI2CAddress(OLED_I2C_ADDR * 2); // u8g2 8-bit shift convention
+    oled.clearBuffer();
+    oled.sendBuffer();
+
+    uint32_t now = millis();
+    lastInteractMs = now;
+    stateEnterMs   = now;
+    scheduleWantPlay(now);
+    nextBlinkMs    = now + randRange(BLINK_MIN_MS, BLINK_MAX_MS);
+    nextLookMs     = now + randRange(LOOK_MIN_MS, LOOK_MAX_MS);
+    Serial.println("ESP32-Pet booted");
+}
+
+void loop() {
+    const uint32_t now = millis();
+
+    // 1. Touch -> state transitions (fresh touch only).
+    if (anyFreshTouch(now)) onInteraction(now);
+
+    // 2. State machine + animation.
+    updateStateMachine(now);
+    updateAnimation(now);
+
+    // 3. Non-blocking audio + face.
+    sound.tick(now);
+    renderFace(now);
+}
