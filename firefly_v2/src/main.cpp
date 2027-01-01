@@ -19,8 +19,8 @@
  * - FLASH: 120-600 ms charge with +/-30% variation (wide randomization)
  * - DOUBLE-BLINK: 10% chance, second pulse 300-800 ms after the first
  * - SWARM BURST: every 40-50 s, 2-3 fireflies flash in a staggered ripple
- * - CAP: at most 3 of the 64 LEDs lit at once (glow halos off by default,
- *   so 3 flies = exactly 3 pixels)
+ * - CAP: at most 1 of the 64 LEDs lit at a time (glow halos off by default,
+ *   so 1 fly = exactly 1 pixel); timings keep their natural randomized delays
  *
  * Improvements over the jar port:
  * - COLORFUL flies: each firefly gets a random vivid hue (full RGB)
@@ -100,8 +100,8 @@ const uint8_t PEAK_BRIGHTNESS_MAX_PERCENT = 100;
 
 // Concurrent LED cap: at most this many of the 64 LEDs lit at any moment.
 // With GLOW_RADIUS = 0 each fly is exactly ONE pixel, so the cap means
-// "3 flies = 3 LEDs". Busy fireflies wait for the next free slot.
-const uint8_t MAX_CONCURRENT_FLIES = 3;
+// "1 fly = 1 LED". Busy fireflies wait for the next free slot.
+const uint8_t MAX_CONCURRENT_FLIES = 1;
 
 // Digital capacitor-fade cutoff: brightness below which a firefly counts
 // as fully dark
@@ -258,6 +258,9 @@ uint8_t swarmFireflies[NUM_FIREFLIES];
 uint8_t swarmCount = 0;
 unsigned long swarmStaggerDelays[NUM_FIREFLIES];
 
+// Defined below; forward-declared so the swarm gate can use it
+uint8_t countLitFireflies();
+
 /**
  * Roll fresh randomized timings and digital "components" for a firefly:
  * charge/idle durations, double-blink chance, its own fade time constant
@@ -389,9 +392,13 @@ void updateSwarmBurst(unsigned long now) {
     if (fly.state != SWARM_WAIT) continue;  // already flashing/faded
 
     if (now >= fly.stateStartTime + swarmStaggerDelays[i]) {
-      fly.state = CHARGING;
-      fly.brightness = (float)fly.peakBrightness / 255.0f;
-      fly.stateStartTime = now;
+      if (countLitFireflies() < MAX_CONCURRENT_FLIES) {
+        fly.state = CHARGING;
+        fly.brightness = (float)fly.peakBrightness / 255.0f;
+        fly.stateStartTime = now;
+      } else {
+        allDone = false;  // cap busy - this member waits for the free slot
+      }
     } else {
       allDone = false;
     }

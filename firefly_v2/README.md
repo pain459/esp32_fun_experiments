@@ -37,7 +37,7 @@ Plus a 470–1000µF capacitor across the 5V/GND rails near the matrix.
 | **Flash (charge)** | 120–600 ms, ±30% variation (wide randomization) |
 | **Double-blink** | 10% chance; second pulse 300–800 ms after the first |
 | **Swarm burst** | Every 40–50 s, 2–3 fireflies flash in a staggered ripple (200–400 ms apart) |
-| **Concurrency cap** | **Max 3 of the 64 LEDs lit at once** — glow halos off by default, so 3 flies = exactly 3 pixels; busy fireflies wait for a free slot |
+| **Concurrency cap** | **Only 1 of the 64 LEDs lit at a time** — glow halos off by default, so 1 fly = exactly 1 pixel; other fireflies wait for the single free slot |
 
 ### Improvements over the first port
 
@@ -91,7 +91,7 @@ All tunable constants are at the top of `src/main.cpp`:
 #define DATA_PIN 27
 const uint8_t GLOBAL_BRIGHTNESS = 140;   // current cap
 const uint8_t NUM_FIREFLIES = 10;        // one per original jar channel
-const uint8_t MAX_CONCURRENT_FLIES = 3;  // cap = lit LEDs (3 of 64)
+const uint8_t MAX_CONCURRENT_FLIES = 1;  // cap = lit LEDs (1 of 64)
 const uint16_t CHARGE_MIN_MS = 120;      // flash duration range
 const uint16_t CHARGE_MAX_MS = 600;
 const uint8_t CHARGE_VARIATION_PERCENT = 30;  // wide flash randomization
