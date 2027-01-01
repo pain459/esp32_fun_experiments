@@ -47,7 +47,7 @@ Plus a 470–1000µF capacitor across the 5V/GND rails near the matrix.
   so no two fireflies are orthogonally or diagonally adjacent.
 - **Digital RC emulation:** addressable LEDs have no variable capacitors or
   resistors, so each firefly gets its own randomized digital "components":
-  - **digital capacitance** → per-firefly fade time constant (`FADE_MS_MIN`–`FADE_MS_MAX`, 350–900 ms)
+  - **digital capacitance** → per-firefly fade time constant (`FADE_MS_MIN`–`FADE_MS_MAX`, 500–1300 ms — scaled ×1.47 for the 1000µF bench capacitor, was tuned for 680µF)
   - **digital resistance/drive** → per-firefly peak brightness (`PEAK_BRIGHTNESS_MIN/MAX_PERCENT`, 60–100%)
 
 ### Digital substitutions for the analog jar
@@ -97,8 +97,8 @@ const uint16_t CHARGE_MAX_MS = 600;
 const uint8_t CHARGE_VARIATION_PERCENT = 30;  // wide flash randomization
 const uint16_t IDLE_MIN_MS = 3000;       // natural rest range
 const uint16_t IDLE_MAX_MS = 12000;
-const uint16_t FADE_MS_MIN = 350;        // digital capacitance range
-const uint16_t FADE_MS_MAX = 900;
+const uint16_t FADE_MS_MIN = 500;        // digital capacitance (1000uF-scaled)
+const uint16_t FADE_MS_MAX = 1300;
 const uint8_t PEAK_BRIGHTNESS_MIN_PERCENT = 60;  // digital drive range
 const uint8_t GLOW_RADIUS = 0;           // 0 = one pixel per fly
 const uint8_t GLOW_FALLOFF_PERCENT = 35; // halo brightness per ring

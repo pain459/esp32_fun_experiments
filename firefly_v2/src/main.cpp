@@ -93,8 +93,10 @@ const uint8_t FLY_SATURATION_MAX = 255;
 // resistors, so each firefly gets randomized digital "components" — its
 // own fade time constant (emulated capacitance) and peak brightness
 // (emulated drive current/resistance).
-const uint16_t FADE_MS_MIN = 350;             // digital capacitance range
-const uint16_t FADE_MS_MAX = 900;
+// Fade range scaled x1.47 (1000/680) for the bench capacitor now fitted:
+// 1000uF (was 680uF) — RC time constant is proportional to capacitance.
+const uint16_t FADE_MS_MIN = 500;             // digital capacitance range
+const uint16_t FADE_MS_MAX = 1300;
 const uint8_t PEAK_BRIGHTNESS_MIN_PERCENT = 60;  // digital resistance range
 const uint8_t PEAK_BRIGHTNESS_MAX_PERCENT = 100;
 
