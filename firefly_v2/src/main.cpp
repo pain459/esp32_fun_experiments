@@ -16,12 +16,20 @@
  *
  * Ported behavior (same state machine as fireflyjar_wroom):
  * - IDLE: 2-6 s rest with +/-20% variation
- * - FLASH: 150-400 ms charge with +/-15% variation
+ * - FLASH: 150-400 ms charge with +/-30% variation (wide randomization)
  * - DOUBLE-BLINK: 10% chance, second pulse 300-500 ms after the first
- * - SWARM BURST: every 40-50 s, 2-10 fireflies flash in a staggered ripple
+ * - SWARM BURST: every 40-50 s, 2-3 fireflies flash in a staggered ripple
+ * - CAP: at most 3 fireflies lit at once; busy fireflies wait for a slot
+ *
+ * Improvements over the jar port:
+ * - COLORFUL flies: each firefly gets a random vivid hue (full RGB)
+ * - SPACING: no two fireflies side by side (Chebyshev distance >= 2)
+ * - DIGITAL RC: no variable caps/resistors on addressable LEDs, so each
+ *   firefly emulates its own capacitance (fadeMs 350-900) and drive
+ *   current (peakBrightness 60-100%) per flash cycle
  *
  * Digital substitutions for the analog jar:
- * - Capacitor fade-out -> exponential brightness decay (FADE_MS)
+ * - Capacitor fade-out -> exponential brightness decay (per-firefly tau)
  * - One LED per channel -> one glowing cell per firefly on the grid
  * - Optional GLOW halos soften single pixels into firefly-like points
  *
@@ -62,7 +70,7 @@ const uint8_t NUM_FIREFLIES = 10;
 // Pulse/charge duration range (milliseconds)
 const uint16_t CHARGE_MIN_MS = 150;
 const uint16_t CHARGE_MAX_MS = 400;
-const uint8_t CHARGE_VARIATION_PERCENT = 15;  // Randomize +/-15%
+const uint8_t CHARGE_VARIATION_PERCENT = 30;  // Randomize +/-30% - wide flash randomization
 
 // Idle rest duration between flashes (milliseconds)
 const uint16_t IDLE_MIN_MS = 2000;
@@ -74,17 +82,34 @@ const uint8_t DOUBLE_BLINK_PROBABILITY = 10;  // percentage (0-100)
 const uint16_t DOUBLE_BLINK_GAP_MIN_MS = 300;
 const uint16_t DOUBLE_BLINK_GAP_MAX_MS = 500;
 
-// Digital capacitor-fade duration (milliseconds) - replaces the analog
-// RC discharge of the jar version.
-const uint16_t FADE_MS = 550;
-// Brightness below which a firefly counts as fully dark
+// Colorful fireflies: each firefly gets a random hue at boot (full RGB
+// spectrum). Saturation floor keeps them vivid, not pastel.
+const uint8_t FLY_SATURATION_MIN = 200;
+const uint8_t FLY_SATURATION_MAX = 255;
+
+// Digital RC emulation: addressable LEDs have no variable capacitors or
+// resistors, so each firefly gets randomized digital "components" — its
+// own fade time constant (emulated capacitance) and peak brightness
+// (emulated drive current/resistance).
+const uint16_t FADE_MS_MIN = 350;             // digital capacitance range
+const uint16_t FADE_MS_MAX = 900;
+const uint8_t PEAK_BRIGHTNESS_MIN_PERCENT = 60;  // digital resistance range
+const uint8_t PEAK_BRIGHTNESS_MAX_PERCENT = 100;
+
+// Concurrent flash cap: at most this many fireflies lit at any moment.
+// Idle fireflies whose timer expires while the floor is busy simply wait
+// for the next free slot.
+const uint8_t MAX_CONCURRENT_FLIES = 3;
+
+// Digital capacitor-fade cutoff: brightness below which a firefly counts
+// as fully dark
 const float FADE_CUTOFF = 0.02f;
 
 // Swarm burst event timing
 const uint16_t SWARM_INTERVAL_MIN_MS = 40000;  // 40 seconds
 const uint16_t SWARM_INTERVAL_MAX_MS = 50000;  // 50 seconds
 const uint8_t SWARM_MIN_FIREFLIES = 2;
-const uint8_t SWARM_MAX_FIREFLIES = 10;
+const uint8_t SWARM_MAX_FIREFLIES = 3;  // capped by MAX_CONCURRENT_FLIES
 const uint16_t SWARM_STAGGER_MIN_MS = 200;
 const uint16_t SWARM_STAGGER_MAX_MS = 400;
 
@@ -92,9 +117,6 @@ const uint16_t SWARM_STAGGER_MAX_MS = 400;
 // 0 disables; 1 = one-ring halo. Halo brightness falls off per ring.
 const uint8_t GLOW_RADIUS = 1;
 const uint8_t GLOW_FALLOFF_PERCENT = 35;  // brightness retained per ring away
-
-// Firefly color: warm amber (classic firefly). RGB triplet.
-const CRGB FIREFLY_COLOR(255, 165, 40);
 
 // Startup self-test timing
 const uint16_t SELFTEST_ROW_MS = 60;
@@ -129,17 +151,37 @@ uint16_t pixXY(uint8_t x, uint8_t y) {
 }
 
 /**
- * Additively light one grid cell at a brightness fraction (0.0-1.0),
- * saturating so overlapping glows never overflow.
+ * HSV -> RGB conversion (hue 0-255, sat/val 0-255) for colorful fireflies.
  */
-void addGlow(uint8_t x, uint8_t y, float brightness) {
+void hsv2rgb(uint8_t h, uint8_t s, uint8_t v, CRGB &out) {
+  uint16_t hf = (uint16_t)((uint32_t)h * 255 / 256);
+  uint8_t region = hf / 43;
+  uint8_t remainder = (hf % 43) * 6;
+  uint8_t p = (uint8_t)((v * (255 - s)) / 255);
+  uint8_t q = (uint8_t)((v * (255 - ((s * remainder) / 255))) / 255);
+  uint8_t t = (uint8_t)((v * (255 - ((s * (255 - remainder)) / 255))) / 255);
+  switch (region) {
+    case 0:  out = CRGB(v, t, p);   break;
+    case 1:  out = CRGB(q, v, p);   break;
+    case 2:  out = CRGB(p, v, t);   break;
+    case 3:  out = CRGB(p, q, v);   break;
+    case 4:  out = CRGB(t, p, v);   break;
+    default: out = CRGB(v, p, q);   break;
+  }
+}
+
+/**
+ * Additively light one grid cell at a brightness fraction (0.0-1.0) in the
+ * firefly's own color, saturating so overlapping glows never overflow.
+ */
+void addGlow(uint8_t x, uint8_t y, const CRGB &color, float brightness) {
   if (brightness <= 0.0f) return;
   if (x >= GRID_W || y >= GRID_H) return;
   uint8_t v = (uint8_t)(brightness * 255.0f);
   leds[pixXY(x, y)] += CRGB(
-    (FIREFLY_COLOR.r * v) / 255,
-    (FIREFLY_COLOR.g * v) / 255,
-    (FIREFLY_COLOR.b * v) / 255);
+    (color.r * v) / 255,
+    (color.g * v) / 255,
+    (color.b * v) / 255);
 }
 
 // ============================================================================
@@ -190,6 +232,9 @@ enum FireflyState {
 struct Firefly {
   uint8_t x;                 // cell on the matrix
   uint8_t y;
+  CRGB color;                // this firefly's random hue
+  uint16_t fadeMs;           // digital capacitance (fade time constant)
+  uint8_t peakBrightness;    // digital drive level (0-255)
   float brightness;          // current rendered brightness (0.0-1.0)
   FireflyState state;
   unsigned long stateStartTime;
@@ -210,7 +255,9 @@ uint8_t swarmCount = 0;
 unsigned long swarmStaggerDelays[NUM_FIREFLIES];
 
 /**
- * Roll fresh randomized timings for a firefly (charge + idle + blink chance).
+ * Roll fresh randomized timings and digital "components" for a firefly:
+ * charge/idle durations, double-blink chance, its own fade time constant
+ * (digital capacitance), peak drive level (digital resistance), and hue.
  */
 void rollTimings(Firefly &fly) {
   uint16_t baseCharge = randomRange(CHARGE_MIN_MS, CHARGE_MAX_MS);
@@ -221,11 +268,22 @@ void rollTimings(Firefly &fly) {
 
   fly.willDoubleBlink = (esp_random() % 100) < DOUBLE_BLINK_PROBABILITY;
   fly.doubleBlinkGap = randomRange(DOUBLE_BLINK_GAP_MIN_MS, DOUBLE_BLINK_GAP_MAX_MS);
+
+  // Digital RC: each firefly emulates its own capacitor + drive level
+  fly.fadeMs = randomRange(FADE_MS_MIN, FADE_MS_MAX);
+  fly.peakBrightness = (uint8_t)(
+    (255UL * randomRange(PEAK_BRIGHTNESS_MIN_PERCENT, PEAK_BRIGHTNESS_MAX_PERCENT)) / 100);
+
+  // Colorful firefly: random hue, vivid saturation
+  hsv2rgb((uint8_t)(esp_random() & 0xFF),
+           (uint8_t)randomRange(FLY_SATURATION_MIN, FLY_SATURATION_MAX),
+           255, fly.color);
 }
 
 /**
- * Assign each firefly a distinct cell on the matrix (min 2-cell spacing
- * between fireflies, with retry fallback so placement always completes).
+ * Assign each firefly a distinct cell on the matrix with strict spacing:
+ * Chebyshev distance >= 2, so NO two fireflies are ever side by side
+ * (orthogonal or diagonal neighbors excluded), with retry fallback.
  */
 void placeFireflies() {
   bool placed[NUM_LEDS] = {false};
@@ -238,13 +296,14 @@ void placeFireflies() {
       y = esp_random() % GRID_H;
       ok = !placed[pixXY(x, y)];
       if (ok) {
-        // Enforce spacing from already-placed fireflies when possible
+        // No side-by-side: Chebyshev distance >= 2 from every placed firefly
         for (uint8_t j = 0; j < i; j++) {
           int8_t dx = (int8_t)x - (int8_t)fireflies[j].x;
           int8_t dy = (int8_t)y - (int8_t)fireflies[j].y;
           if (dx < 0) dx = -dx;
           if (dy < 0) dy = -dy;
-          if (dx + dy < 3) { ok = false; break; }  // Manhattan distance >= 3
+          int8_t cheb = dx > dy ? dx : dy;
+          if (cheb < 2) { ok = false; break; }
         }
       }
     }
@@ -325,7 +384,7 @@ void updateSwarmBurst(unsigned long now) {
 
     if (now >= fly.stateStartTime + swarmStaggerDelays[i]) {
       fly.state = CHARGING;
-      fly.brightness = 1.0f;
+      fly.brightness = (float)fly.peakBrightness / 255.0f;
       fly.stateStartTime = now;
     } else {
       allDone = false;
@@ -338,6 +397,19 @@ void updateSwarmBurst(unsigned long now) {
     swarmActive = false;
     scheduleNextSwarm();
   }
+}
+
+/**
+ * Count fireflies currently lit (CHARGING or fading) - enforces the
+ * MAX_CONCURRENT_FLIES cap.
+ */
+uint8_t countLitFireflies() {
+  uint8_t n = 0;
+  for (uint8_t i = 0; i < NUM_FIREFLIES; i++) {
+    FireflyState st = fireflies[i].state;
+    if (st == CHARGING || st == FADE) n++;
+  }
+  return n;
 }
 
 /**
@@ -368,6 +440,8 @@ void endFade(Firefly &fly, unsigned long now) {
 
 /**
  * Update one firefly's state machine (fully non-blocking).
+ * Flashes honor the MAX_CONCURRENT_FLIES cap: a firefly whose idle timer
+ * expires while the floor is busy simply waits for a free slot.
  */
 void updateFirefly(uint8_t index, unsigned long now) {
   Firefly &fly = fireflies[index];
@@ -376,11 +450,14 @@ void updateFirefly(uint8_t index, unsigned long now) {
   switch (fly.state) {
     case IDLE:
       if (elapsed >= fly.idleDuration) {
+        if (countLitFireflies() >= MAX_CONCURRENT_FLIES) {
+          break;  // Floor is busy - wait for the next free slot (rechecked each frame)
+        }
         DEBUG_PRINT("Firefly ");
         DEBUG_PRINT(index);
         DEBUG_PRINT(" flashing\n");
         fly.state = CHARGING;
-        fly.brightness = 1.0f;
+        fly.brightness = (float)fly.peakBrightness / 255.0f;
         fly.stateStartTime = now;
       }
       break;
@@ -395,10 +472,10 @@ void updateFirefly(uint8_t index, unsigned long now) {
       break;
 
     case FADE: {
-      // Exponential decay mirroring the capacitor discharge curve
-      float tau = (float)FADE_MS / 3.0f;
+      // Exponential decay using THIS firefly's digital capacitance
+      float tau = (float)fly.fadeMs / 3.0f;
       fly.brightness = expf(-(float)elapsed / tau);
-      if (fly.brightness < FADE_CUTOFF || elapsed >= (unsigned long)FADE_MS) {
+      if (fly.brightness < FADE_CUTOFF || elapsed >= (unsigned long)fly.fadeMs) {
         endFade(fly, now);
       }
       break;
@@ -406,11 +483,14 @@ void updateFirefly(uint8_t index, unsigned long now) {
 
     case DOUBLE_FLASH_GAP:
       if (elapsed >= fly.doubleBlinkGap) {
+        if (countLitFireflies() >= MAX_CONCURRENT_FLIES) {
+          break;  // Cap still busy - hold the gap and retry next frame
+        }
         DEBUG_PRINT("Firefly ");
         DEBUG_PRINT(index);
         DEBUG_PRINT(" double-flash\n");
         fly.state = CHARGING;
-        fly.brightness = 1.0f;
+        fly.brightness = (float)fly.peakBrightness / 255.0f;
         fly.stateStartTime = now;
       }
       break;
@@ -460,12 +540,12 @@ void loop() {
     updateFirefly(i, now);
   }
 
-  // Render: clear + additive glows
+  // Render: clear + additive glows in each firefly's own color
   clearAll();
   for (uint8_t i = 0; i < NUM_FIREFLIES; i++) {
     Firefly &fly = fireflies[i];
     if (fly.brightness <= FADE_CUTOFF) continue;
-    addGlow(fly.x, fly.y, fly.brightness);
+    addGlow(fly.x, fly.y, fly.color, fly.brightness);
     // Soft halo rings around the lit cell (firefly feel, not harsh pixels)
     float falloff = (float)GLOW_FALLOFF_PERCENT / 100.0f;
     float halo = fly.brightness * falloff;
@@ -478,7 +558,7 @@ void loop() {
           if (cheb != ring) continue;  // ring perimeter only
           uint8_t gx = fly.x + (uint8_t)dx;
           uint8_t gy = fly.y + (uint8_t)dy;
-          if (gx < GRID_W && gy < GRID_H) addGlow(gx, gy, halo);
+          if (gx < GRID_W && gy < GRID_H) addGlow(gx, gy, fly.color, halo);
         }
       }
       halo *= falloff;  // each ring dimmer than the last

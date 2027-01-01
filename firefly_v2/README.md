@@ -34,9 +34,21 @@ Plus a 470–1000µF capacitor across the 5V/GND rails near the matrix.
 | Behavior | Timing |
 |---|---|
 | **Idle rest** | 2–6 s per firefly, ±20% variation |
-| **Flash (charge)** | 150–400 ms, ±15% variation |
+| **Flash (charge)** | 150–400 ms, **±30% variation** (wide randomization) |
 | **Double-blink** | 10% chance; second pulse 300–500 ms after the first |
-| **Swarm burst** | Every 40–50 s, 2–10 fireflies flash in a staggered ripple (200–400 ms apart) |
+| **Swarm burst** | Every 40–50 s, 2–3 fireflies flash in a staggered ripple (200–400 ms apart) |
+| **Concurrency cap** | **Max 3 fireflies lit at once** — busy fireflies wait for a free slot |
+
+### Improvements over the first port
+
+- **Colorful flies:** each firefly gets a random vivid hue (full RGB spectrum,
+  saturation ≥ 200/255) — re-rolled after every fade cycle.
+- **No side-by-side fireflies:** placement enforces Chebyshev distance ≥ 2,
+  so no two fireflies are orthogonally or diagonally adjacent.
+- **Digital RC emulation:** addressable LEDs have no variable capacitors or
+  resistors, so each firefly gets its own randomized digital "components":
+  - **digital capacitance** → per-firefly fade time constant (`FADE_MS_MIN`–`FADE_MS_MAX`, 350–900 ms)
+  - **digital resistance/drive** → per-firefly peak brightness (`PEAK_BRIGHTNESS_MIN/MAX_PERCENT`, 60–100%)
 
 ### Digital substitutions for the analog jar
 
@@ -44,10 +56,11 @@ The original jar fades each LED through a physical RC capacitor discharge
 (High-Z pin trick). On addressable LEDs there is no capacitor — the port
 substitutes:
 
-- **Analog capacitor fade → exponential brightness decay** (`FADE_MS`, τ = FADE_MS/3)
-  matching the discharge curve feel.
+- **Analog capacitor fade → exponential brightness decay** with a
+  **per-firefly time constant** (`FADE_MS_MIN`–`FADE_MS_MAX`) — the digital
+  capacitance of the port.
 - **One LED per channel → one glowing cell per firefly** on random, spaced
-  grid positions (Manhattan distance ≥ 3 where possible).
+  grid positions (Chebyshev distance ≥ 2 — never side by side).
 - **Soft glow halos** (`GLOW_RADIUS`, `GLOW_FALLOFF_PERCENT`) soften single
   pixels into firefly-like points with additive compositing.
 
@@ -78,11 +91,13 @@ All tunable constants are at the top of `src/main.cpp`:
 #define DATA_PIN 27
 const uint8_t GLOBAL_BRIGHTNESS = 140;   // current cap
 const uint8_t NUM_FIREFLIES = 10;        // one per original jar channel
+const uint8_t MAX_CONCURRENT_FLIES = 3;  // hard cap on lit fireflies
 const uint16_t CHARGE_MIN_MS = 150;      // flash duration range
 const uint16_t CHARGE_MAX_MS = 400;
-const uint16_t IDLE_MIN_MS = 2000;       // rest range
-const uint16_t IDLE_MAX_MS = 6000;
-const uint16_t FADE_MS = 550;            // digital capacitor fade
+const uint8_t CHARGE_VARIATION_PERCENT = 30;  // wide flash randomization
+const uint16_t FADE_MS_MIN = 350;        // digital capacitance range
+const uint16_t FADE_MS_MAX = 900;
+const uint8_t PEAK_BRIGHTNESS_MIN_PERCENT = 60;  // digital drive range
 const uint8_t GLOW_RADIUS = 1;           // halo rings (0 = off)
 const uint8_t GLOW_FALLOFF_PERCENT = 35; // halo brightness per ring
 ```
@@ -101,12 +116,12 @@ LED and the data line work.
 
 ## Notes
 
-- Firefly positions are assigned at boot (distinct, spaced cells); reset the
-  board to re-scatter them.
+- Firefly positions are assigned at boot (distinct, non-adjacent cells);
+  reset the board to re-scatter them.
+- Each firefly is a different color (random hue, re-rolled every cycle) —
+  the jar's amber uniformity becomes a colorful swarm.
 - Set `GLOW_RADIUS = 0` for crisp single-pixel fireflies; 1 (default) gives
   the soft halo that reads as a glowing bug on a dark floor.
-- Warm amber (`255, 165, 40`) is the classic firefly color — tweak
-  `FIREFLY_COLOR` for a different species.
 - If colors look wrong, try `GRB` → `RGB` in the `FastLED.addLeds` call.
 
 ## License
