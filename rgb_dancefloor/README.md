@@ -4,7 +4,7 @@ A beat-driven dancefloor simulator for the **WS2812B-64** 8×8 addressable LED
 matrix, driven by an ESP32-WROOM-32. Six rotating light patterns keep the floor
 moving to a virtual 125 BPM beat — all timing is non-blocking.
 
-**Configured for ESP32-WROOM-32 (DevKit) + Adafruit NeoPixel driver.**
+**Configured for ESP32-WROOM-32 (DevKit) + FastLED driver.**
 
 ## Hardware Requirements
 
@@ -54,14 +54,16 @@ row-major, set `SERPENTINE_LAYOUT = false`.
 The scheduler runs one pattern for a random 6–14 seconds, then switches to a
 different random pattern. All patterns share the beat clock (`BEAT_BPM`).
 
-| Pattern | Behavior |
-|---|---|
-| **twinkle** | Random cells flash at full brightness on the beat and decay exponentially |
-| **equalizer** | 8 columns behave like audio bars — fast rise, slow fall, green→red by height |
-| **color_wipe** | Rainbow waves scroll diagonally across the floor with a brightness wave |
-| **strobe** | Whole-grid flashes synced to the beat, new color each hit, embers between |
-| **checker** | Checkerboard pulse ramps brightness within each beat, palette occasionally swaps |
-| **rain** | Colored drops fall down random columns with fading trails; whitened heads |
+| # | Pattern | Behavior |
+|---|---------|----------|
+| 1 | **saturday_night_fever** | 2×2 disco tiles pop in saturated neon (magenta/cyan/yellow/electric blue), fade out smoothly via `fadeToBlackBy` |
+| 2 | **bass_ripples** | Square rings expand from the center on every beat — vaporwave palette, hypnotic tunnel |
+| 3 | **spectrum_analyzer** | 8 noise-driven EQ columns (`inoise8` Perlin), green→yellow→red gradient, white falling-peak dots |
+| 4 | **disco_ball** | Rotating cross beam spinning around the center, bright core with pastel shimmering trail |
+| 5 | **corner_strobe** | Alternating quadrant bursts (TL+BR vs TR+BL), sharp white vs deep purple/blue — club drop |
+| 6 | **pacman_chaser** | Neon train chasing along the perimeter, spiraling ring by ring inward, white burst at the center |
+| 7 | **lava_plasma** | 2D Perlin plasma (`inoise8(x, y, z)`) morphing through deep violet → hot pink → fiery orange |
+| 8 | **starlight_sparkle** | Midnight-blue base layer with crisp white and gold glitter sparkles fading like camera flashes |
 
 ## Installation
 
@@ -73,12 +75,12 @@ different random pattern. All patterns share the beat clock (`BEAT_BPM`).
    ```bash
    pio run --target upload
    ```
-   The Adafruit NeoPixel library is pulled automatically via `lib_deps`.
+   The FastLED library is pulled automatically via `lib_deps`.
 
 ### Using Arduino IDE
 
 1. Install [ESP32 board support](https://docs.espressif.com/projects/arduino-esp32/en/latest/installing.html)
-2. Install the **Adafruit NeoPixel** library via Library Manager
+2. Install the **FastLED** library via Library Manager
 3. Open `src/main.cpp` (rename to `main.ino` if needed)
 4. Select board: "ESP32 Dev Module" → Upload
 
@@ -125,8 +127,7 @@ Then open Serial Monitor at 115200 baud to see pattern switches.
 - GPIO 27 is a safe choice on WROOM-32 boards; avoid 6–11 (SPI flash) and
   strapping pins (0, 2, 15) for the data line.
 - If colors look wrong (e.g. red/green swapped), your panel may use a
-  different color order — try `NEO_RGB` instead of `NEO_GRB` in the
-  `Adafruit_NeoPixel` constructor.
+  different color order — try `GRB` → `RGB` in the `FastLED.addLeds` call.
 
 ## License
 
