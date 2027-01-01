@@ -37,6 +37,7 @@ Plus a 470–1000µF capacitor across the 5V/GND rails near the matrix.
 | **Flash (charge)** | 120–600 ms, ±30% variation (wide randomization) |
 | **Double-blink** | 10% chance; second pulse 300–800 ms after the first |
 | **Swarm burst** | Every 40–50 s, 2–3 fireflies flash in a staggered ripple (200–400 ms apart) |
+| **Synchronization** | Pulse-coupled oscillators: a flash nudges nearby flies' phases forward (`COUPLING_RADIUS` = 3 cells, `COUPLING_EPSILON` = 0.15) — neighbors gradually fall into unison, like real *Photinus carolinus* displays |
 | **Concurrency cap** | **Only 1 of the 64 LEDs lit at a time** — glow halos off by default, so 1 fly = exactly 1 pixel; other fireflies wait for the single free slot |
 
 ### Improvements over the first port
@@ -63,6 +64,18 @@ substitutes:
   grid positions (Chebyshev distance ≥ 2 — never side by side).
 - **Soft glow halos** (`GLOW_RADIUS`, `GLOW_FALLOFF_PERCENT`) soften single
   pixels into firefly-like points with additive compositing.
+
+### Synchronization behavior
+
+Each firefly is a **phase oscillator** accumulating at its own intrinsic rate
+(`1/idleDuration` — every fly keeps its natural tempo). When a firefly
+flashes, every IDLE firefly within `COUPLING_RADIUS` gets its phase nudged
+forward by `COUPLING_EPSILON` (pulse coupling, Mirollo–Strogatz style).
+Neighbors that observe each other's flashes gradually **fall into unison** —
+the synchronized displays real *Photinus carolinus* fireflies are famous
+for, emerging from local coupling with no central conductor. Swarm flashes
+couple too. Tunables: `COUPLING_RADIUS` (3 cells), `COUPLING_EPSILON`
+(0.15 per flash).
 
 ## Installation
 

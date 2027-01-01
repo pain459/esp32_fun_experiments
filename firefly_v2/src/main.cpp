@@ -21,6 +21,10 @@
  * - SWARM BURST: every 40-50 s, 2-3 fireflies flash in a staggered ripple
  * - CAP: at most 1 of the 64 LEDs lit at a time (glow halos off by default,
  *   so 1 fly = exactly 1 pixel); timings keep their natural randomized delays
+ * - SYNCHRONIZATION: pulse-coupled oscillators (Mirollo-Strogatz style) —
+ *   each fly is a phase oscillator; a flash nudges nearby flies' phases
+ *   forward, so neighbors gradually fall into unison (the famous
+ *   synchronized firefly displays, emergently)
  *
  * Improvements over the jar port:
  * - COLORFUL flies: each firefly gets a random vivid hue (full RGB)
@@ -108,6 +112,14 @@ const uint8_t MAX_CONCURRENT_FLIES = 1;
 // Digital capacitor-fade cutoff: brightness below which a firefly counts
 // as fully dark
 const float FADE_CUTOFF = 0.02f;
+
+// Synchronization behavior (pulse-coupled oscillators, Mirollo-Strogatz style):
+// each firefly is a phase oscillator accumulating at its own intrinsic rate;
+// when a firefly flashes, every IDLE firefly within COUPLING_RADIUS gets its
+// phase nudged forward by COUPLING_EPSILON. Repeated nudges pull nearby
+// flies toward unison — the famous synchronized firefly displays, emergently.
+const uint8_t COUPLING_RADIUS = 3;     // Chebyshev distance for coupling
+const float COUPLING_EPSILON = 0.15;   // phase nudge per observed flash
 
 // Swarm burst event timing
 const uint16_t SWARM_INTERVAL_MIN_MS = 40000;  // 40 seconds
@@ -242,6 +254,7 @@ struct Firefly {
   uint16_t fadeMs;           // digital capacitance (fade time constant)
   uint8_t peakBrightness;    // digital drive level (0-255)
   float brightness;          // current rendered brightness (0.0-1.0)
+  float phase;               // sync oscillator phase (0..1, flashes at >= 1)
   FireflyState state;
   unsigned long stateStartTime;
   uint16_t chargeDuration;
@@ -262,6 +275,8 @@ unsigned long swarmStaggerDelays[NUM_FIREFLIES];
 
 // Defined below; forward-declared so the swarm gate can use it
 uint8_t countLitFireflies();
+// Defined below; a flash nudges nearby flies' phases toward unison
+void coupleNeighbors(uint8_t index);
 
 /**
  * Roll fresh randomized timings and digital "components" for a firefly:
@@ -287,6 +302,10 @@ void rollTimings(Firefly &fly) {
   hsv2rgb((uint8_t)(esp_random() & 0xFF),
            (uint8_t)randomRange(FLY_SATURATION_MIN, FLY_SATURATION_MAX),
            255, fly.color);
+
+  // Fresh sync cycle: phase starts at zero (intrinsic rate comes from
+  // idleDuration, so each fly keeps its own natural tempo)
+  fly.phase = 0.0f;
 }
 
 /**
@@ -398,6 +417,7 @@ void updateSwarmBurst(unsigned long now) {
         fly.state = CHARGING;
         fly.brightness = (float)fly.peakBrightness / 255.0f;
         fly.stateStartTime = now;
+        coupleNeighbors(swarmFireflies[i]);  // swarm flash also couples
       } else {
         allDone = false;  // cap busy - this member waits for the free slot
       }
@@ -454,28 +474,58 @@ void endFade(Firefly &fly, unsigned long now) {
 }
 
 /**
- * Update one firefly's state machine (fully non-blocking).
- * Flashes honor the MAX_CONCURRENT_FLIES cap: a firefly whose idle timer
- * expires while the floor is busy simply waits for a free slot.
+ * Pulse coupling: when firefly `index` flashes, every IDLE firefly within
+ * COUPLING_RADIUS (Chebyshev) gets its phase nudged forward. Repeated
+ * nudges pull neighbors toward unison — emergent synchronization.
  */
-void updateFirefly(uint8_t index, unsigned long now) {
+void coupleNeighbors(uint8_t index) {
+  Firefly &src = fireflies[index];
+  for (uint8_t j = 0; j < NUM_FIREFLIES; j++) {
+    if (j == index) continue;
+    Firefly &nbr = fireflies[j];
+    if (nbr.state != IDLE) continue;  // only resting flies get nudged
+
+    int8_t dx = (int8_t)src.x - (int8_t)nbr.x;
+    int8_t dy = (int8_t)src.y - (int8_t)nbr.y;
+    if (dx < 0) dx = -dx;
+    if (dy < 0) dy = -dy;
+    int8_t cheb = dx > dy ? dx : dy;
+    if (cheb <= COUPLING_RADIUS) {
+      nbr.phase += COUPLING_EPSILON;
+      if (nbr.phase > 1.0f) nbr.phase = 1.0f;  // hold at 1.0 until it can flash
+    }
+  }
+}
+
+/**
+ * Update one firefly's state machine (fully non-blocking).
+ * IDLE is phase-driven: the firefly accumulates phase at its intrinsic
+ * rate (1/idleDuration) and flashes when phase reaches 1.0, honoring the
+ * MAX_CONCURRENT_FLIES cap (phase holds at 1.0 until a slot frees).
+ */
+void updateFirefly(uint8_t index, unsigned long now, float dt) {
   Firefly &fly = fireflies[index];
   unsigned long elapsed = now - fly.stateStartTime;
 
   switch (fly.state) {
-    case IDLE:
-      if (elapsed >= fly.idleDuration) {
+    case IDLE: {
+      // Phase oscillator: intrinsic rate from this firefly's idle duration
+      fly.phase += (1000.0f / (float)fly.idleDuration) * dt;
+      if (fly.phase >= 1.0f) {
         if (countLitFireflies() >= MAX_CONCURRENT_FLIES) {
-          break;  // Floor is busy - wait for the next free slot (rechecked each frame)
+          break;  // cap busy — hold phase at 1.0, flash when a slot frees
         }
         DEBUG_PRINT("Firefly ");
         DEBUG_PRINT(index);
         DEBUG_PRINT(" flashing\n");
+        fly.phase = 0.0f;
         fly.state = CHARGING;
         fly.brightness = (float)fly.peakBrightness / 255.0f;
         fly.stateStartTime = now;
+        coupleNeighbors(index);  // this flash couples nearby flies
       }
       break;
+    }
 
     case CHARGING:
       if (elapsed >= fly.chargeDuration) {
@@ -544,6 +594,7 @@ void loop() {
 
   // Frame-rate limiter
   if (now - lastFrameMs < FRAME_INTERVAL_MS) return;
+  float dt = (now - lastFrameMs) / 1000.0f;
   lastFrameMs = now;
 
   // Swarm burst scheduling
@@ -552,7 +603,7 @@ void loop() {
 
   // Update all fireflies (skip those mid-swarm-stagger)
   for (uint8_t i = 0; i < NUM_FIREFLIES; i++) {
-    updateFirefly(i, now);
+    updateFirefly(i, now, dt);
   }
 
   // Render: clear + additive glows in each firefly's own color
