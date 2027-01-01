@@ -132,13 +132,45 @@ you prefer a single sensor, wire one module's SIG to any one of GPIO 4/5/6
 and leave the others unconnected. Keep pads away from the buzzer's GPIO 10
 wire to avoid capacitive crosstalk, and keep the I2C runs (GPIO 8/9) short.
 
+- **THINKING** — the brain decided on its own (not a touch reflex): eyes keep
+  the same footprint, shifted slightly **up-right** with a thin ~22% top squint
+  mask; **staggered thinking dots** (`•` → `• •` → `• • •`) appear near the top
+  corner; the mouth becomes a tiny dash shifted aside. Lasts `THINKING_MS`
+  (500ms), then smoothly enters the winning expression.
+
+## Offline Brain (utility-based "thinking", 100% on-device)
+
+`Brain.h/.cpp` — no Wi-Fi/HTTP/LLM; everything `millis()`-driven:
+
+- **Internal drives (0–100):** `energy` (drains awake ~5min 100→25, recharges
+  in SLEEP), `affection` (grows with petting, slowly decays when ignored),
+  `boredom` (rises in IDLE, drops on interaction), `curiosity` (spikes on
+  quick taps/waking, decays), `annoyance` (rapid pokes / repeated low-energy
+  wakes), and derived `mood` (affection·0.5 + energy·0.3 − boredom·0.2).
+- **Decision engine:** every `BRAIN_TICK_MS` (2s) while awake, candidate states
+  are utility-scored (`score(SLEEP)` rises sharply as energy < 25;
+  `score(WANT_PLAY)` from boredom + energy + `playReward`; `score(SAD)` from
+  low affection + high boredom; `score(ANGRY)` from annoyance / repeated
+  low-energy wakes; `score(CURIOUS)` from curiosity spikes) plus small random
+  jitter — the pet feels organic, never rigidly timed. A winner plays
+  THINKING, then the winning expression. Replaces the old random WANT_PLAY timer.
+- **Habit learning (NVS / `Preferences.h`):** `playReward` (raised when petted
+  shortly after WANT_PLAY, lowered when ignored — adjusts play eagerness) and
+  `interactionCount` (total valid touches — the pet becomes **more affectionate**
+  and **quicker to smile** over time). Written **only** every 5 minutes and
+  before entering SLEEP — never per-tick.
+- **Single entry point:** all touch gestures route through `onBrainEvent()`.
+  `BrainEvent` includes placeholders `EVENT_SLIDE/SHAKE/LIFT/CLAP` so an
+  accelerometer/audio sensor plugs into the same brain logic later.
+
 ## Project layout
 
 ```
 esp32_pet/
 ├── platformio.ini
 └── src/
-    ├── main.cpp     # CONFIG (pins + timing) + 11-state FSM + gesture classifier + emoji face
+    ├── main.cpp     # CONFIG (pins + timing) + 12-state FSM + gesture classifier + emoji face
+    ├── Brain.h/.cpp # offline brain: drives, utility decisions, NVS habit learning
     └── Sound.h/.cpp # LEDC passive-buzzer non-blocking tone sequencer
 ```
 

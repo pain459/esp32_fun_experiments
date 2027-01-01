@@ -15,6 +15,7 @@
 #include <U8g2lib.h>
 #include <math.h>
 #include "Sound.h"
+#include "Brain.h"
 
 // =============================================================================
 //  CONFIG — pins, display, and all timing constants (tune here)
@@ -50,9 +51,7 @@
 #define HAPPY_BOUNCE_PX    2   // happy organic-smile vertical bounce amplitude
 
 // ---- State-machine timing (ms) ----
-#define SLEEP_TIMEOUT_MS     180000  // inactivity -> SLEEP (3 min)
-#define WANT_PLAY_MIN_MS      45000  // earliest random attention-seeking chirp
-#define WANT_PLAY_MAX_MS     120000  // latest
+#define SLEEP_TIMEOUT_MS     180000  // inactivity -> SLEEP (3 min, hard fallback)
 #define WANT_PLAY_HOLD_MS      8000  // WANT_PLAY ignored this long -> SAD
 #define SAD_HOLD_MS            8000  // SAD ignored this long -> DISAPPOINTED
 #define DISAPPOINTED_HOLD_MS   8000  // DISAPPOINTED ignored -> ANGRY
@@ -102,6 +101,10 @@
 #define GRUMPY_HOLD_MS        1500  // triple-tap grumpy hold before calming
 #define EXCITED_HOP_PX            3  // double-tap hop height (2-3px)
 
+// ---- Offline brain (utility decision engine) ----
+#define BRAIN_TICK_MS          2000  // utility scoring cadence while awake
+#define THINKING_MS            500   // THINKING micro-animation (400-600ms)
+
 // =============================================================================
 //  State machine
 // =============================================================================
@@ -117,16 +120,19 @@ enum PetState {
     WAKING,        // waking (surprised)
     CURIOUS,       // single tap: quick curious/surprised look
     EXCITED,       // double tap: giddy double-hop
+    THINKING,      // brain decided on its own: pensive micro-animation
 };
 
 PetState   state          = IDLE;
 uint32_t   stateEnterMs   = 0;   // when the current state was entered
 uint32_t   lastInteractMs = 0;   // last touch (drives SLEEP inactivity)
-uint32_t   nextWantPlayMs = 0;   // next random attention-seeking trigger
 uint32_t   happySoundMs   = 0;   // last happy tone (cooldown)
 uint32_t   settleUntilMs  = 0;   // contented settle window after HAPPY
 uint8_t    ignoreCount    = 0;   // consecutive ignored attention prompts
 bool       gestureAnger   = false; // ANGRY came from a triple tap (calms to IDLE)
+PetState   pendingState   = IDLE; // state the brain enters after THINKING
+uint32_t   nextBrainMs    = 0;   // next utility-scoring tick
+Brain      brain;                // offline on-device brain (drives + decisions)
 
 // Blink / gaze / zzz animation state
 uint32_t   nextBlinkMs    = 0;
@@ -148,9 +154,6 @@ U8G2_SSD1306_128X64_NONAME_F_HW_I2C oled(U8G2_R0, U8X8_PIN_NONE, PIN_OLED_SCL, P
 // ---- helpers ---------------------------------------------------------------
 static uint32_t randRange(uint32_t lo, uint32_t hi) {
     return lo + (millis() % (hi - lo + 1));
-}
-static void scheduleWantPlay(uint32_t now) {
-    nextWantPlayMs = now + randRange(WANT_PLAY_MIN_MS, WANT_PLAY_MAX_MS);
 }
 static void enterState(PetState s, uint32_t now) {
     state = s;
@@ -258,50 +261,69 @@ GestureKind tickGesture(uint32_t now) {
 }
 
 // =============================================================================
-//  Gesture handling — drives state transitions + audio
+//  Gesture handling — ALL touch gestures route through ONE brain entry point
 // =============================================================================
-void onGesture(GestureKind g, uint32_t now) {
-    lastInteractMs = now;                 // every valid gesture resets sleep timer
-    switch (g) {
-    case G_WAKE:                          // press while asleep -> smooth wake
+// onBrainEvent: feeds the brain (drives + NVS habits) and applies the reflex
+// state transition + audio. Future sensors (EVENT_SLIDE/SHAKE/LIFT/CLAP) will
+// plug into the same function.
+void onBrainEvent(Brain::BrainEvent event, uint32_t now) {
+    brain.applyEvent(event);        // drives + habits update first
+    lastInteractMs = now;           // every valid gesture resets the sleep timer
+    nextBrainMs    = now;           // let the brain re-decide right after this
+
+    switch (event) {
+    case Brain::EVENT_WAKE:         // press while asleep -> smooth wake
         enterState(WAKING, now);
         sound.wakeChirp();
         break;
 
-    case G_SINGLE:                        // quick poke -> curious/surprised look
+    case Brain::EVENT_SINGLE_TAP:   // quick poke -> curious/surprised look
         if (state == SLEEP || state == WAKING) break;  // already waking
+        if (state == WANT_PLAY) brain.rewardForPlay(); // petted after asking
         enterState(CURIOUS, now);
-        sound.boop();                     // short soft "boop"
+        sound.boop();               // short soft "boop"
         ignoreCount = 0;
         break;
 
-    case G_DOUBLE:                        // playful pat -> excited giddy reaction
+    case Brain::EVENT_DOUBLE_TAP:   // playful pat -> excited giddy reaction
+        if (state == WANT_PLAY) brain.rewardForPlay();
         enterState(EXCITED, now);
-        sound.doubleChirp();              // cheerful rising double-chirp
+        sound.doubleChirp();        // cheerful rising double-chirp
         ignoreCount = 0;
-        scheduleWantPlay(now);
         break;
 
-    case G_TRIPLE:                        // rapid poke -> grumpy (annoying)
-        gestureAnger = true;              // calms to IDLE after GRUMPY_HOLD_MS
+    case Brain::EVENT_TRIPLE_TAP:   // rapid poke -> grumpy (annoying)
+        gestureAnger = true;        // calms to IDLE after GRUMPY_HOLD_MS
         enterState(ANGRY, now);
-        sound.grumpyBuzz();               // short low grumpy double-buzz
+        sound.grumpyBuzz();         // short low grumpy double-buzz
         break;
 
-    case G_HOLD_START:                    // petting -> deeply happy WHILE held
+    case Brain::EVENT_HOLD_START:   // petting -> deeply happy WHILE held
+        if (state == WANT_PLAY) brain.rewardForPlay();
         enterState(HAPPY, now);
         if (now - happySoundMs >= HAPPY_SOUND_COOLDOWN_MS) {
             happySoundMs = now;
-            sound.happyTone();            // once on entry — never spammed
+            sound.happyTone();      // once on entry — never spammed
         }
         break;
 
-    case G_HOLD_END:                      // release -> slide the smile back to IDLE
+    case Brain::EVENT_HOLD_END:     // release -> slide the smile back to IDLE
         enterState(IDLE, now);
         settleUntilMs = now + HAPPY_SETTLE_MS;
-        scheduleWantPlay(now);
         break;
 
+    default: break;                 // EVENT_SLIDE/SHAKE/LIFT/CLAP: future sensors
+    }
+}
+
+void onGesture(GestureKind g, uint32_t now) {
+    switch (g) {
+    case G_WAKE:       onBrainEvent(Brain::EVENT_WAKE, now); break;
+    case G_SINGLE:     onBrainEvent(Brain::EVENT_SINGLE_TAP, now); break;
+    case G_DOUBLE:     onBrainEvent(Brain::EVENT_DOUBLE_TAP, now); break;
+    case G_TRIPLE:     onBrainEvent(Brain::EVENT_TRIPLE_TAP, now); break;
+    case G_HOLD_START: onBrainEvent(Brain::EVENT_HOLD_START, now); break;
+    case G_HOLD_END:   onBrainEvent(Brain::EVENT_HOLD_END, now);   break;
     default: break;
     }
 }
@@ -309,25 +331,46 @@ void onGesture(GestureKind g, uint32_t now) {
 // =============================================================================
 //  State machine update — all transitions millis()-based, non-blocking
 // =============================================================================
+// Utility-based "thinking": every BRAIN_TICK_MS while awake, score candidate
+// states; if a winner emerges, play the THINKING micro-animation, then enter
+// the winning expression. Replaces rigid random WANT_PLAY timing.
+void brainThink(uint32_t now) {
+    if ((int32_t)(now - nextBrainMs) < 0) return;
+    nextBrainMs = now + BRAIN_TICK_MS;
+
+    Brain::Autonomy a = brain.decide();
+    PetState target;
+    switch (a) {
+    case Brain::AUTO_SLEEP:      target = SLEEP;     break;
+    case Brain::AUTO_WANT_PLAY:  target = WANT_PLAY; break;
+    case Brain::AUTO_SAD:        target = SAD;       break;
+    case Brain::AUTO_ANGRY:      target = ANGRY;     break;
+    case Brain::AUTO_CURIOUS:    target = CURIOUS;   break;
+    default: return;                    // AUTO_NONE: stay put
+    }
+    if (target == state) return;
+    pendingState = target;
+    enterState(THINKING, now);
+}
+
 void updateStateMachine(uint32_t now) {
     switch (state) {
     case IDLE:
-        // Inactivity -> SLEEP.
+        // Hard inactivity fallback -> SLEEP (energy-driven sleep is primary).
         if (now - lastInteractMs >= SLEEP_TIMEOUT_MS) {
+            brain.save();               // persist habits before sleeping
             enterState(SLEEP, now);
-        }
-        // Random attention-seeking -> WANT_PLAY.
-        else if ((int32_t)(now - nextWantPlayMs) >= 0) {
-            enterState(WANT_PLAY, now);
-            sound.playfulChirp();
+        } else {
+            brainThink(now);            // utility scoring -> THINKING -> winner
         }
         break;
 
     case WANT_PLAY:
-        // Ignored past the hold timeout -> SAD (play a sigh on entry).
-        // A touch here is handled by onInteraction -> HAPPY.
+        // Ignored past the hold timeout -> SAD (play a sigh on entry) and the
+        // pet learns its play requests get ignored (playReward drops).
         if (now - stateEnterMs >= WANT_PLAY_HOLD_MS) {
             ignoreCount++;
+            brain.penalizeIgnoredPlay();
             enterState(SAD, now);
             sound.sigh();
         }
@@ -379,7 +422,6 @@ void updateStateMachine(uint32_t now) {
         if (!gest.holdActive) {
             enterState(IDLE, now);
             settleUntilMs = now + HAPPY_SETTLE_MS;
-            scheduleWantPlay(now);
         }
         break;
 
@@ -394,6 +436,18 @@ void updateStateMachine(uint32_t now) {
         // Giddy double-hop reaction, then settle back to IDLE.
         if (now - stateEnterMs >= EXCITED_DURATION_MS) {
             enterState(IDLE, now);
+        }
+        break;
+
+    case THINKING:
+        // Pensive micro-animation finished -> smoothly enter the winning
+        // expression the brain decided on (with its entry sound).
+        if (now - stateEnterMs >= THINKING_MS) {
+            enterState(pendingState, now);
+            if (pendingState == WANT_PLAY) sound.playfulChirp();
+            else if (pendingState == SAD)  sound.sigh();
+            else if (pendingState == ANGRY) { gestureAnger = false; sound.grumpyBuzz(); }
+            if (pendingState == SLEEP) brain.save();
         }
         break;
 
@@ -569,10 +623,12 @@ void renderFace(uint32_t now) {
 
     case HAPPY: {
         // Petting (hold-driven): organic smile via the cheek-push circle, eased
-        // in over HAPPY_ENTER_MS, then a GENTLE SLOW cozy bounce while held.
+        // in (faster as interactionCount grows), then a GENTLE SLOW cozy
+        // bounce while held.
         uint32_t t = now - stateEnterMs;
-        smileMask = (t >= HAPPY_ENTER_MS) ? 1.0f
-                                          : easeInOut((float)t / (float)HAPPY_ENTER_MS);
+        float enterMs = brain.smileEaseMs();
+        smileMask = (t >= (uint32_t)enterMs) ? 1.0f
+                                          : easeInOut((float)t / enterMs);
         dy -= (int)(HAPPY_BOUNCE_PX * (sinf(now * 2 * PI / (float)HAPPY_COZY_MS) * 0.5f + 0.5f));
         break;
     }
@@ -593,6 +649,15 @@ void renderFace(uint32_t now) {
         if (t < 250)                    hop = sinf((float)t * PI / 250.0f);               // hop 1
         else if (t >= 350 && t < 600)   hop = sinf((float)(t - 350) * PI / 250.0f);       // hop 2
         dy -= (int)(EXCITED_HOP_PX * hop);
+        break;
+    }
+
+    case THINKING: {
+        // Brain deliberating on its own: eyes keep the same footprint, shifted
+        // slightly UP-RIGHT with a subtle narrow squint (thin ~22% top mask).
+        // Thinking dots + side-shifted dash mouth are drawn below.
+        dx = 2; dy = -1;
+        topMask = 0.22f;
         break;
     }
 
@@ -791,6 +856,8 @@ void renderFace(uint32_t now) {
         drawMouthRage(now);                                // gritting teeth
     } else if (state == WAKING) {
         oled.setDrawColor(1); oled.drawCircle(MOUTH_CX, MOUTH_Y, 3); // hollow circle (o)
+    } else if (state == THINKING) {
+        oled.setDrawColor(1); oled.drawBox(MOUTH_CX + 5, MOUTH_Y, 8, 2); // tiny dash shifted aside
     } else if (state == SLEEP) {
         // Breath-synced sleeping mouth: moves with the face (dy). Inhale = tiny
         // relaxed dot; exhale = tiny soft hollow oval (quiet sigh/snore). During
@@ -806,6 +873,14 @@ void renderFace(uint32_t now) {
         }
     } else {
         oled.setDrawColor(1); oled.drawBox(MOUTH_CX - 5, MOUTH_Y, 10, 2);    // dash
+    }
+
+    // ---- Thinking dots: staggered (-> • • -> • • •) near the top corner ----
+    if (state == THINKING) {
+        uint32_t tt = now - stateEnterMs;
+        oled.setDrawColor(1);
+        for (int i = 0; i < 3; ++i)
+            if (tt >= (uint32_t)i * 160) oled.drawBox(4 + i * 5, 4, 2, 2);
     }
 
     // ---- Sleeping zzz: floating z/Z drifting up + outward, continuous loop ----
@@ -877,8 +952,9 @@ void drawZzz(uint32_t now) {
 void updateAnimation(uint32_t now) {
     bool awake = (state != SLEEP);   // blink/gaze only while awake-ish
 
-    // Schedule blinks while awake (SAD handles its own slow blink).
-    if (awake && state != SAD && state != WAKING && (int32_t)(now - nextBlinkMs) >= 0) {
+    // Schedule blinks while awake (SAD/THINKING/WAKING handle their own eyes).
+    if (awake && state != SAD && state != WAKING && state != THINKING
+        && (int32_t)(now - nextBlinkMs) >= 0) {
         blinkUntilMs = now + BLINK_DURATION_MS;
         nextBlinkMs  = now + randRange(BLINK_MIN_MS, BLINK_MAX_MS);
     }
@@ -908,6 +984,7 @@ void setup() {
     pinMode(PIN_TOUCH_PLAY, INPUT);
 
     sound.begin();
+    brain.begin();                     // load learned habits from NVS
     oled.begin();
     oled.setI2CAddress(OLED_I2C_ADDR * 2); // u8g2 8-bit shift convention
     oled.clearBuffer();
@@ -916,7 +993,7 @@ void setup() {
     uint32_t now = millis();
     lastInteractMs = now;
     stateEnterMs   = now;
-    scheduleWantPlay(now);
+    nextBrainMs    = now + BRAIN_TICK_MS;
     nextBlinkMs    = now + randRange(BLINK_MIN_MS, BLINK_MAX_MS);
     nextLookMs     = now + randRange(LOOK_MIN_MS, LOOK_MAX_MS);
     Serial.println("ESP32-Pet booted");
@@ -925,7 +1002,10 @@ void setup() {
 void loop() {
     const uint32_t now = millis();
 
-    // 1. Touch gestures -> state transitions (debounced, non-blocking).
+    // 0. Brain: advance drives (energy/boredom/...) + periodic NVS save.
+    brain.tick(now, state == SLEEP);
+
+    // 1. Touch gestures -> brain event -> state transitions.
     GestureKind g = tickGesture(now);
     if (g != G_NONE) onGesture(g, now);
 
