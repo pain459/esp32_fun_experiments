@@ -19,6 +19,8 @@ public:
     void grumpyBuzz();            // low double-beep (entering ANGRY)
     void happyTone();            // gentle cute trill (HAPPY)
     void wakeChirp();            // soft rising wake-up (WAKING)
+    void boop();                 // short soft poke blip (single tap / CURIOUS)
+    void doubleChirp();          // cheerful rising double-chirp (double tap)
 
 private:
     uint8_t        _pin;

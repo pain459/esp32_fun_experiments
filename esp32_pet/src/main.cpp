@@ -58,11 +58,10 @@
 #define DISAPPOINTED_HOLD_MS   8000  // DISAPPOINTED ignored -> ANGRY
 #define ANGRY_HOLD_MS          8000  // ANGRY ignored -> RAGE
 #define RAGE_HOLD_MS           8000  // RAGE ignored -> SLEEP (gives up)
-#define HAPPY_ENTER_MS        400   // organic smile mask slides in (ease)
-#define HAPPY_HOLD_MS        1500   // smile holds
-#define HAPPY_EXIT_MS        350    // smile mask slides back out (ease)
-#define HAPPY_DURATION_MS   (HAPPY_ENTER_MS + HAPPY_HOLD_MS)  // time in HAPPY
+#define HAPPY_ENTER_MS        400   // organic smile mask slides in (ease) on hold
+#define HAPPY_EXIT_MS         350    // smile mask slides back out (ease)
 #define HAPPY_SETTLE_MS      HAPPY_EXIT_MS                    // slide-back window in IDLE
+#define HAPPY_COZY_MS        1100   // slow cozy bounce period while held
 #define WAKE_STIR_MS         250   // deep sleep -> stirring
 #define WAKE_HEAVY_MS        450   // stirring -> heavy eyelids
 #define WAKE_BLINK_MS        300   // heavy eyelids -> groggy blink -> full awake
@@ -93,9 +92,15 @@
 #define LOOK_STEP_PX             1  // px/frame the gaze eases toward target
 #define HAPPY_SOUND_COOLDOWN_MS 800  // min gap between happy tones (anti-spam)
 
-// ---- Touch ----
-#define TOUCH_DEBOUNCE_MS      50   // must be stable HIGH this long = fresh touch
-#define TOUCH_REFIRE_MS      1000   // min gap so a HELD touch doesn't re-fire
+// ---- Touch gesture classification (ms) ----
+#define TOUCH_DEBOUNCE_MS      30   // 25-40ms debounce on the raw pad lines
+#define TAP_MAX_MS            300   // press released under this = a tap
+#define TAP_WINDOW_MS         350   // wait this long for a follow-up tap
+#define LONG_HOLD_MS          500   // held this long = petting (head rub)
+#define CURIOUS_DURATION_MS   600   // single-tap curious/surprised look
+#define EXCITED_DURATION_MS   1200  // double-tap giddy reaction
+#define GRUMPY_HOLD_MS        1500  // triple-tap grumpy hold before calming
+#define EXCITED_HOP_PX            3  // double-tap hop height (2-3px)
 
 // =============================================================================
 //  State machine
@@ -107,9 +112,11 @@ enum PetState {
     DISAPPOINTED,  // heavier neglect (half-closed lids)
     ANGRY,         // grumpy (inner furrow)
     RAGE,          // steep furrow + shake
-    HAPPY,         // petting response
+    HAPPY,         // petting response (hold-driven)
     SLEEP,         // dozing
     WAKING,        // waking (surprised)
+    CURIOUS,       // single tap: quick curious/surprised look
+    EXCITED,       // double tap: giddy double-hop
 };
 
 PetState   state          = IDLE;
@@ -119,6 +126,7 @@ uint32_t   nextWantPlayMs = 0;   // next random attention-seeking trigger
 uint32_t   happySoundMs   = 0;   // last happy tone (cooldown)
 uint32_t   settleUntilMs  = 0;   // contented settle window after HAPPY
 uint8_t    ignoreCount    = 0;   // consecutive ignored attention prompts
+bool       gestureAnger   = false; // ANGRY came from a triple tap (calms to IDLE)
 
 // Blink / gaze / zzz animation state
 uint32_t   nextBlinkMs    = 0;
@@ -157,55 +165,144 @@ static float easeInOut(float t) {
 }
 
 // =============================================================================
-//  Touch input — debounce + fresh-vs-held edge detection
+//  Touch gesture classifier — non-blocking, millis()-driven
 // =============================================================================
-struct Pad {
-    uint8_t  pin;
-    bool     lastLevel;
-    uint32_t lastChangeMs;
-    uint32_t lastFireMs;
-};
-Pad pads[] = {
-    {PIN_TOUCH_PET,  false, 0, 0},
-    {PIN_TOUCH_FEED, false, 0, 0},
-    {PIN_TOUCH_PLAY, false, 0, 0},
+// All TTP223 pads act as ONE sensor: any pad HIGH = touched. The classifier
+// debounces (25-40ms), then distinguishes:
+//   - Single Tap:     press released < TAP_MAX_MS, no follow-up within TAP_WINDOW_MS.
+//   - Double Tap:     two quick taps within the tap window.
+//   - Triple Tap:     3+ taps within the window (rapid poke).
+//   - Long Hold:      held continuously >= LONG_HOLD_MS (petting / head rub).
+enum GestureKind {
+    G_NONE,
+    G_WAKE,         // any press while SLEEP -> wake immediately (no tap window)
+    G_SINGLE,       // quick poke
+    G_DOUBLE,       // playful pat
+    G_TRIPLE,       // rapid poke (annoying)
+    G_HOLD_START,   // finger settled into a long hold (petting)
+    G_HOLD_END,     // finger lifted off the pad
 };
 
-// Returns true only on a FRESH touch (rising edge, debounced, not held).
-bool pollPad(Pad& p, uint32_t now) {
-    bool level = digitalRead(p.pin) == HIGH;
-    if (level != p.lastLevel) { p.lastChangeMs = now; p.lastLevel = level; }
-    if (level &&
-        now - p.lastChangeMs >= TOUCH_DEBOUNCE_MS &&
-        now - p.lastFireMs   >= TOUCH_REFIRE_MS) {
-        p.lastFireMs = now;
-        return true;   // fresh touch event
+struct GestureState {
+    bool     raw      = false;   // last raw reading
+    bool     stable   = false;   // debounced state
+    uint32_t rawEdgeMs = 0;      // when the raw line last changed
+    uint32_t pressStartMs = 0;   // when the current press began
+    uint32_t releaseMs  = 0;     // when the last tap released (window start)
+    uint8_t  tapCount = 0;       // taps counted in the current burst
+    bool     pending  = false;   // awaiting the disambiguation window
+    bool     holdActive = false; // a long hold is currently firing
+};
+GestureState gest;
+
+static bool anyPadDown() {
+    return digitalRead(PIN_TOUCH_PET) == HIGH ||
+           digitalRead(PIN_TOUCH_FEED) == HIGH ||
+           digitalRead(PIN_TOUCH_PLAY) == HIGH;
+}
+
+// Classify gestures; returns at most ONE event per call (non-blocking).
+GestureKind tickGesture(uint32_t now) {
+    GestureKind g = G_NONE;
+
+    // Debounce the combined pad line.
+    bool raw = anyPadDown();
+    if (raw != gest.raw) { gest.raw = raw; gest.rawEdgeMs = now; }
+    if (now - gest.rawEdgeMs < TOUCH_DEBOUNCE_MS) return G_NONE;  // still bouncing
+
+    if (raw != gest.stable) {
+        gest.stable = raw;
+        if (raw) {
+            // ---- Press edge ----
+            gest.pressStartMs = now;
+            if (state == SLEEP) {
+                // Wake IMMEDIATELY on any press — don't wait for the tap window.
+                gest.pending = false;
+                gest.tapCount = 0;
+                g = G_WAKE;
+            }
+        } else {
+            // ---- Release edge ----
+            uint32_t held = now - gest.pressStartMs;
+            if (gest.holdActive) {
+                gest.holdActive = false;
+                g = G_HOLD_END;                 // finger lifted off a petting hold
+            } else if (held < TAP_MAX_MS) {
+                gest.tapCount++;                // count the completed tap
+                gest.pending   = true;          // (re)arm the disambiguation window
+                gest.releaseMs = now;
+            }
+            // held >= TAP_MAX_MS but < LONG_HOLD_MS: an in-between press —
+            // not a tap, not a hold; leave the burst alone.
+        }
     }
-    return false;
-}
 
-bool anyFreshTouch(uint32_t now) {
-    for (auto& p : pads) if (pollPad(p, now)) return true;
-    return false;
+    // Long hold fires WHILE the finger is still down (never waits for a window).
+    if (gest.stable && !gest.holdActive &&
+        now - gest.pressStartMs >= LONG_HOLD_MS) {
+        gest.holdActive = true;
+        gest.pending = false;
+        gest.tapCount = 0;
+        g = G_HOLD_START;
+    }
+
+    // Classify the tap burst once the follow-up window expires.
+    if (gest.pending && now - gest.releaseMs >= TAP_WINDOW_MS) {
+        gest.pending = false;
+        if (gest.tapCount >= 3)  g = G_TRIPLE;
+        else if (gest.tapCount == 2) g = G_DOUBLE;
+        else if (gest.tapCount == 1) g = G_SINGLE;
+        gest.tapCount = 0;
+    }
+    return g;
 }
 
 // =============================================================================
-//  Interaction handling — drives state transitions
+//  Gesture handling — drives state transitions + audio
 // =============================================================================
-void onInteraction(uint32_t now) {
-    lastInteractMs = now;                 // reset inactivity / sleep timer
-    ignoreCount    = 0;                   // clear ignored-prompt counters
-    if (state == SLEEP) {
-        // Waking: pet touched it while asleep -> soft wake chirp + open eyes.
+void onGesture(GestureKind g, uint32_t now) {
+    lastInteractMs = now;                 // every valid gesture resets sleep timer
+    switch (g) {
+    case G_WAKE:                          // press while asleep -> smooth wake
         enterState(WAKING, now);
         sound.wakeChirp();
-    } else {
-        // HAPPY from any awake state. Happy tone once, with cooldown.
+        break;
+
+    case G_SINGLE:                        // quick poke -> curious/surprised look
+        if (state == SLEEP || state == WAKING) break;  // already waking
+        enterState(CURIOUS, now);
+        sound.boop();                     // short soft "boop"
+        ignoreCount = 0;
+        break;
+
+    case G_DOUBLE:                        // playful pat -> excited giddy reaction
+        enterState(EXCITED, now);
+        sound.doubleChirp();              // cheerful rising double-chirp
+        ignoreCount = 0;
+        scheduleWantPlay(now);
+        break;
+
+    case G_TRIPLE:                        // rapid poke -> grumpy (annoying)
+        gestureAnger = true;              // calms to IDLE after GRUMPY_HOLD_MS
+        enterState(ANGRY, now);
+        sound.grumpyBuzz();               // short low grumpy double-buzz
+        break;
+
+    case G_HOLD_START:                    // petting -> deeply happy WHILE held
         enterState(HAPPY, now);
         if (now - happySoundMs >= HAPPY_SOUND_COOLDOWN_MS) {
             happySoundMs = now;
-            sound.happyTone();
+            sound.happyTone();            // once on entry — never spammed
         }
+        break;
+
+    case G_HOLD_END:                      // release -> slide the smile back to IDLE
+        enterState(IDLE, now);
+        settleUntilMs = now + HAPPY_SETTLE_MS;
+        scheduleWantPlay(now);
+        break;
+
+    default: break;
     }
 }
 
@@ -248,14 +345,21 @@ void updateStateMachine(uint32_t now) {
         // Still ignored -> ANGRY (grumpy double-beep on entry).
         if (now - stateEnterMs >= DISAPPOINTED_HOLD_MS) {
             ignoreCount++;
+            gestureAnger = false;         // ladder anger (escalates to RAGE)
             enterState(ANGRY, now);
             sound.grumpyBuzz();
         }
         break;
 
     case ANGRY:
-        // Still ignored -> escalate to RAGE.
-        if (now - stateEnterMs >= ANGRY_HOLD_MS) {
+        if (gestureAnger) {
+            // Triple-tap grump: calm back to IDLE after GRUMPY_HOLD_MS.
+            if (now - stateEnterMs >= GRUMPY_HOLD_MS) {
+                gestureAnger = false;
+                enterState(IDLE, now);
+            }
+        } else if (now - stateEnterMs >= ANGRY_HOLD_MS) {
+            // Still ignored -> escalate to RAGE.
             ignoreCount++;
             enterState(RAGE, now);
         }
@@ -269,11 +373,27 @@ void updateStateMachine(uint32_t now) {
         break;
 
     case HAPPY:
-        // A couple of seconds of petting, then smoothly settle back to IDLE.
-        if (now - stateEnterMs >= HAPPY_DURATION_MS) {
+        // HOLD-DRIVEN: the smile lives while the finger stays on the pad.
+        // Safety net: if the hold somehow ended without a release edge,
+        // slide back to IDLE with the contented settle.
+        if (!gest.holdActive) {
             enterState(IDLE, now);
             settleUntilMs = now + HAPPY_SETTLE_MS;
             scheduleWantPlay(now);
+        }
+        break;
+
+    case CURIOUS:
+        // Quick-poke curious look is brief, then back to IDLE.
+        if (now - stateEnterMs >= CURIOUS_DURATION_MS) {
+            enterState(IDLE, now);
+        }
+        break;
+
+    case EXCITED:
+        // Giddy double-hop reaction, then settle back to IDLE.
+        if (now - stateEnterMs >= EXCITED_DURATION_MS) {
+            enterState(IDLE, now);
         }
         break;
 
@@ -448,12 +568,31 @@ void renderFace(uint32_t now) {
         break;
 
     case HAPPY: {
-        // Organic smile: slide the black cheek-push circle in (eased), then hold
-        // with a gentle vertical bounce. Full white eyes stay underneath.
+        // Petting (hold-driven): organic smile via the cheek-push circle, eased
+        // in over HAPPY_ENTER_MS, then a GENTLE SLOW cozy bounce while held.
         uint32_t t = now - stateEnterMs;
         smileMask = (t >= HAPPY_ENTER_MS) ? 1.0f
                                           : easeInOut((float)t / (float)HAPPY_ENTER_MS);
-        dy -= (int)(HAPPY_BOUNCE_PX * (sinf(now * 2 * PI / 250.0f) * 0.5f + 0.5f));
+        dy -= (int)(HAPPY_BOUNCE_PX * (sinf(now * 2 * PI / (float)HAPPY_COZY_MS) * 0.5f + 0.5f));
+        break;
+    }
+
+    case CURIOUS: {
+        // Quick poke: eyes widen slightly and glance UP toward the touch sensor.
+        eyeScalePct = 112;
+        dy = -2;
+        if (blinking) openness = 0.08f;
+        break;
+    }
+
+    case EXCITED: {
+        // Playful pat: organic smile eyes + a quick DOUBLE-hop vertical bounce.
+        smileMask = 1.0f;
+        uint32_t t = now - stateEnterMs;
+        float hop = 0.0f;
+        if (t < 250)                    hop = sinf((float)t * PI / 250.0f);               // hop 1
+        else if (t >= 350 && t < 600)   hop = sinf((float)(t - 350) * PI / 250.0f);       // hop 2
+        dy -= (int)(EXCITED_HOP_PX * hop);
         break;
     }
 
@@ -599,7 +738,7 @@ void renderFace(uint32_t now) {
         oled.setDrawColor(1);
         oled.drawBox(lxC - EYE_W / 2, cyE, EYE_W, wakeEyePx);
         oled.drawBox(rxC - EYE_W / 2, cyE, EYE_W, wakeEyePx);
-    } else if (state == HAPPY || (state == IDLE && smileMask > 0.0f)) {
+    } else if (state == HAPPY || state == EXCITED || (state == IDLE && smileMask > 0.0f)) {
         // Organic smile: FULL white rounded-rect eyes + black cheek-push circle
         // sliding up from below to carve a soft smiling crescent.
         drawRoundedEye(lxC, cyE, w, h, openness);
@@ -637,7 +776,7 @@ void renderFace(uint32_t now) {
     }
 
     // ---- Mouth ----
-    bool organicSmile = (state == HAPPY) || (state == IDLE && smileMask > 0.3f);
+    bool organicSmile = (state == HAPPY || state == EXCITED) || (state == IDLE && smileMask > 0.3f);
     if (organicSmile) {
         drawSmileMouth(MOUTH_CX, MOUTH_Y);                 // small upward smile (u)
     } else if (state == WANT_PLAY) {
@@ -764,7 +903,9 @@ void updateAnimation(uint32_t now) {
 // =============================================================================
 void setup() {
     Serial.begin(115200);
-    for (auto& p : pads) pinMode(p.pin, INPUT);
+    pinMode(PIN_TOUCH_PET,  INPUT);
+    pinMode(PIN_TOUCH_FEED, INPUT);
+    pinMode(PIN_TOUCH_PLAY, INPUT);
 
     sound.begin();
     oled.begin();
@@ -784,8 +925,9 @@ void setup() {
 void loop() {
     const uint32_t now = millis();
 
-    // 1. Touch -> state transitions (fresh touch only).
-    if (anyFreshTouch(now)) onInteraction(now);
+    // 1. Touch gestures -> state transitions (debounced, non-blocking).
+    GestureKind g = tickGesture(now);
+    if (g != G_NONE) onGesture(g, now);
 
     // 2. State machine + animation.
     updateStateMachine(now);

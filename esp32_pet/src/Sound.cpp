@@ -21,6 +21,12 @@ static const ToneStep SEQ_HAPPY[] = {     // gentle cute trill
 static const ToneStep SEQ_WAKE[] = {      // soft rising wake-up
     {NOTE_C5, 70}, {NOTE_E5, 90},
 };
+static const ToneStep SEQ_BOOP[] = {      // short soft poke blip (single tap)
+    {NOTE_E5, 45},
+};
+static const ToneStep SEQ_DOUBLE[] = {    // cheerful rising double-chirp
+    {NOTE_C5, 55}, {NOTE_G5, 70},
+};
 
 Sound::Sound(uint8_t pin) : _pin(pin), _seq(nullptr), _noteCount(0), _idx(0),
                             _noteStartMs(0) {}
@@ -63,3 +69,5 @@ void Sound::sigh()         { play(SEQ_SIGH, 3); }
 void Sound::grumpyBuzz()   { play(SEQ_GRUMPY, 3); }
 void Sound::happyTone()    { play(SEQ_HAPPY, 3); }
 void Sound::wakeChirp()    { play(SEQ_WAKE, 2); }
+void Sound::boop()         { play(SEQ_BOOP, 1); }
+void Sound::doubleChirp()  { play(SEQ_DOUBLE, 2); }
