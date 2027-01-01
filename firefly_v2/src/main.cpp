@@ -15,11 +15,12 @@
  *   Optional: 470-1000 uF capacitor across the 5V/GND rails near the matrix.
  *
  * Ported behavior (same state machine as fireflyjar_wroom):
- * - IDLE: 2-6 s rest with +/-20% variation
- * - FLASH: 150-400 ms charge with +/-30% variation (wide randomization)
- * - DOUBLE-BLINK: 10% chance, second pulse 300-500 ms after the first
+ * - IDLE: 3-12 s rest with +/-30% variation (natural firefly cadence)
+ * - FLASH: 120-600 ms charge with +/-30% variation (wide randomization)
+ * - DOUBLE-BLINK: 10% chance, second pulse 300-800 ms after the first
  * - SWARM BURST: every 40-50 s, 2-3 fireflies flash in a staggered ripple
- * - CAP: at most 3 fireflies lit at once; busy fireflies wait for a slot
+ * - CAP: at most 3 of the 64 LEDs lit at once (glow halos off by default,
+ *   so 3 flies = exactly 3 pixels)
  *
  * Improvements over the jar port:
  * - COLORFUL flies: each firefly gets a random vivid hue (full RGB)
@@ -67,20 +68,21 @@ const uint16_t FRAME_INTERVAL_MS = 20;  // ~50 fps
 // Number of fireflies (mirrors the 10 LED channels of the jar)
 const uint8_t NUM_FIREFLIES = 10;
 
-// Pulse/charge duration range (milliseconds)
-const uint16_t CHARGE_MIN_MS = 150;
-const uint16_t CHARGE_MAX_MS = 400;
-const uint8_t CHARGE_VARIATION_PERCENT = 30;  // Randomize +/-30% - wide flash randomization
+// Pulse/charge duration range (milliseconds) - natural firefly flash length
+const uint16_t CHARGE_MIN_MS = 120;
+const uint16_t CHARGE_MAX_MS = 600;
+const uint8_t CHARGE_VARIATION_PERCENT = 30;  // Randomize +/-30% - wide randomization
 
-// Idle rest duration between flashes (milliseconds)
-const uint16_t IDLE_MIN_MS = 2000;
-const uint16_t IDLE_MAX_MS = 6000;
-const uint8_t IDLE_VARIATION_PERCENT = 20;    // Randomize +/-20%
+// Idle rest duration between flashes (milliseconds) - natural fireflies
+// rest for many seconds between signals; wide range keeps the floor organic
+const uint16_t IDLE_MIN_MS = 3000;
+const uint16_t IDLE_MAX_MS = 12000;
+const uint8_t IDLE_VARIATION_PERCENT = 30;    // Randomize +/-30%
 
 // Double-blink probability and timing
 const uint8_t DOUBLE_BLINK_PROBABILITY = 10;  // percentage (0-100)
 const uint16_t DOUBLE_BLINK_GAP_MIN_MS = 300;
-const uint16_t DOUBLE_BLINK_GAP_MAX_MS = 500;
+const uint16_t DOUBLE_BLINK_GAP_MAX_MS = 800;
 
 // Colorful fireflies: each firefly gets a random hue at boot (full RGB
 // spectrum). Saturation floor keeps them vivid, not pastel.
@@ -96,9 +98,9 @@ const uint16_t FADE_MS_MAX = 900;
 const uint8_t PEAK_BRIGHTNESS_MIN_PERCENT = 60;  // digital resistance range
 const uint8_t PEAK_BRIGHTNESS_MAX_PERCENT = 100;
 
-// Concurrent flash cap: at most this many fireflies lit at any moment.
-// Idle fireflies whose timer expires while the floor is busy simply wait
-// for the next free slot.
+// Concurrent LED cap: at most this many of the 64 LEDs lit at any moment.
+// With GLOW_RADIUS = 0 each fly is exactly ONE pixel, so the cap means
+// "3 flies = 3 LEDs". Busy fireflies wait for the next free slot.
 const uint8_t MAX_CONCURRENT_FLIES = 3;
 
 // Digital capacitor-fade cutoff: brightness below which a firefly counts
@@ -113,9 +115,11 @@ const uint8_t SWARM_MAX_FIREFLIES = 3;  // capped by MAX_CONCURRENT_FLIES
 const uint16_t SWARM_STAGGER_MIN_MS = 200;
 const uint16_t SWARM_STAGGER_MAX_MS = 400;
 
-// Firefly glow: soft halo on neighbors of a lit cell (firefly feel).
-// 0 disables; 1 = one-ring halo. Halo brightness falls off per ring.
-const uint8_t GLOW_RADIUS = 1;
+// Firefly glow: soft halo on neighbors of a lit cell. DEFAULT 0 = one
+// pixel per fly, so MAX_CONCURRENT_FLIES caps the count of LIT LEDs
+// (3 flies = 3 LEDs of 64). Set 1 for halos — prettier, but each fly then
+// lights up to 9 extra pixels. Halo brightness falls off per ring.
+const uint8_t GLOW_RADIUS = 0;
 const uint8_t GLOW_FALLOFF_PERCENT = 35;  // brightness retained per ring away
 
 // Startup self-test timing
@@ -332,7 +336,9 @@ void initFirefly(uint8_t index) {
   Firefly &fly = fireflies[index];
   fly.brightness = 0.0f;
   fly.state = IDLE;
-  fly.stateStartTime = millis() + randomRange(0, IDLE_MIN_MS);  // stagger starts
+  // Wide stagger across the full idle range so boot-up looks organic,
+  // with the fireflies surfacing at naturalistic spread-out moments
+  fly.stateStartTime = millis() + randomRange(500, IDLE_MAX_MS);
   rollTimings(fly);
 }
 

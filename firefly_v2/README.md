@@ -33,11 +33,11 @@ Plus a 470–1000µF capacitor across the 5V/GND rails near the matrix.
 
 | Behavior | Timing |
 |---|---|
-| **Idle rest** | 2–6 s per firefly, ±20% variation |
-| **Flash (charge)** | 150–400 ms, **±30% variation** (wide randomization) |
-| **Double-blink** | 10% chance; second pulse 300–500 ms after the first |
+| **Idle rest** | 3–12 s per firefly, ±30% variation (natural firefly cadence) |
+| **Flash (charge)** | 120–600 ms, ±30% variation (wide randomization) |
+| **Double-blink** | 10% chance; second pulse 300–800 ms after the first |
 | **Swarm burst** | Every 40–50 s, 2–3 fireflies flash in a staggered ripple (200–400 ms apart) |
-| **Concurrency cap** | **Max 3 fireflies lit at once** — busy fireflies wait for a free slot |
+| **Concurrency cap** | **Max 3 of the 64 LEDs lit at once** — glow halos off by default, so 3 flies = exactly 3 pixels; busy fireflies wait for a free slot |
 
 ### Improvements over the first port
 
@@ -91,14 +91,16 @@ All tunable constants are at the top of `src/main.cpp`:
 #define DATA_PIN 27
 const uint8_t GLOBAL_BRIGHTNESS = 140;   // current cap
 const uint8_t NUM_FIREFLIES = 10;        // one per original jar channel
-const uint8_t MAX_CONCURRENT_FLIES = 3;  // hard cap on lit fireflies
-const uint16_t CHARGE_MIN_MS = 150;      // flash duration range
-const uint16_t CHARGE_MAX_MS = 400;
+const uint8_t MAX_CONCURRENT_FLIES = 3;  // cap = lit LEDs (3 of 64)
+const uint16_t CHARGE_MIN_MS = 120;      // flash duration range
+const uint16_t CHARGE_MAX_MS = 600;
 const uint8_t CHARGE_VARIATION_PERCENT = 30;  // wide flash randomization
+const uint16_t IDLE_MIN_MS = 3000;       // natural rest range
+const uint16_t IDLE_MAX_MS = 12000;
 const uint16_t FADE_MS_MIN = 350;        // digital capacitance range
 const uint16_t FADE_MS_MAX = 900;
 const uint8_t PEAK_BRIGHTNESS_MIN_PERCENT = 60;  // digital drive range
-const uint8_t GLOW_RADIUS = 1;           // halo rings (0 = off)
+const uint8_t GLOW_RADIUS = 0;           // 0 = one pixel per fly
 const uint8_t GLOW_FALLOFF_PERCENT = 35; // halo brightness per ring
 ```
 
@@ -120,8 +122,9 @@ LED and the data line work.
   reset the board to re-scatter them.
 - Each firefly is a different color (random hue, re-rolled every cycle) —
   the jar's amber uniformity becomes a colorful swarm.
-- Set `GLOW_RADIUS = 0` for crisp single-pixel fireflies; 1 (default) gives
-  the soft halo that reads as a glowing bug on a dark floor.
+- Set `GLOW_RADIUS = 1` for soft halos — prettier, but each fly then lights
+  up to 9 extra pixels, so the "3 lit LEDs" cap becomes a "3 flies" cap
+  instead of a pixel cap. Default 0 keeps one pixel per fly.
 - If colors look wrong, try `GRB` → `RGB` in the `FastLED.addLeds` call.
 
 ## License
