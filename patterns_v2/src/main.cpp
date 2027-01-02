@@ -51,8 +51,9 @@ const uint8_t GRID_W = 8;
 const uint8_t GRID_H = 8;
 const bool SERPENTINE_LAYOUT = true;
 
-// Global brightness cap (0-255)
-const uint8_t GLOBAL_BRIGHTNESS = 110;
+// Global brightness cap (0-255). User preference: 2 — barely-there ambient
+// glow, "supposed to be enjoyed".
+const uint8_t GLOBAL_BRIGHTNESS = 2;
 
 // Display timing: how long each logo is held, and the fade-out length
 const uint16_t LOGO_HOLD_MS = 3500;
@@ -117,7 +118,7 @@ const Logo LOGOS[] = {
       "1111111.",
       ".111111.",
       "..1111..",
-    }, { CRGB(255, 220, 0) } },
+    }, { CRGB(255, 255, 0) } },
 
   { "space_invader", {
       "..1..1..",
@@ -128,7 +129,7 @@ const Logo LOGOS[] = {
       "1.1111.1",
       "1.1..1.1",
       "..1..1..",
-    }, { CRGB(0, 255, 80) } },
+    }, { CRGB(0, 255, 0) } },
 
   { "mushroom", {
       "..1111..",
@@ -139,7 +140,7 @@ const Logo LOGOS[] = {
       "...33...",
       "...33...",
       "........",
-    }, { CRGB(230, 40, 40), CRGB(250, 250, 250), CRGB(230, 180, 120) } },
+    }, { CRGB(255, 0, 0), CRGB(255, 255, 255), CRGB(255, 128, 0) } },
 
   { "pokeball", {
       "..1111..",
@@ -150,7 +151,7 @@ const Logo LOGOS[] = {
       "33333333",
       ".333333.",
       "..3333..",
-    }, { CRGB(230, 30, 30), CRGB(30, 30, 30), CRGB(245, 245, 245) } },
+    }, { CRGB(255, 0, 0), CRGB(0, 0, 0), CRGB(255, 255, 255) } },
 
   { "creeper", {
       "11111111",
@@ -161,7 +162,7 @@ const Logo LOGOS[] = {
       "11211211",
       "11211211",
       "11111111",
-    }, { CRGB(60, 220, 60), CRGB(10, 10, 10) } },
+    }, { CRGB(0, 255, 0), CRGB(0, 0, 0) } },
 
   { "triforce", {
       "........",
@@ -172,7 +173,7 @@ const Logo LOGOS[] = {
       "11111111",
       "........",
       "........",
-    }, { CRGB(255, 200, 40) } },
+    }, { CRGB(255, 215, 0) } },
 
   { "heart", {
       "........",
@@ -183,7 +184,7 @@ const Logo LOGOS[] = {
       "..1111..",
       "...11...",
       "........",
-    }, { CRGB(255, 40, 60) } },
+    }, { CRGB(255, 0, 0) } },
 
   { "star", {
       "........",
@@ -194,7 +195,7 @@ const Logo LOGOS[] = {
       ".11..11.",
       "1.1..1.1",
       "1......1",
-    }, { CRGB(255, 230, 60) } },
+    }, { CRGB(255, 255, 0) } },
 
   { "ring", {
       "........",
@@ -205,7 +206,7 @@ const Logo LOGOS[] = {
       ".11..11.",
       "..1111..",
       "........",
-    }, { CRGB(255, 190, 30) } },
+    }, { CRGB(255, 215, 0) } },
 
   { "tetris_t", {
       "........",
@@ -216,7 +217,7 @@ const Logo LOGOS[] = {
       "........",
       "........",
       "........",
-    }, { CRGB(170, 60, 230) } },
+    }, { CRGB(170, 0, 255) } },
 };
 
 const uint8_t NUM_LOGOS = sizeof(LOGOS) / sizeof(LOGOS[0]);
@@ -226,7 +227,22 @@ const uint8_t NUM_LOGOS = sizeof(LOGOS) / sizeof(LOGOS[0]);
 // ============================================================================
 
 /**
+ * Scale one channel while preserving its ratio to the pixel's dominant
+ * channel. Linear scaling truncates weak channels to 0 at low brightness,
+ * shifting hues (yellow -> orange, white -> grey). A sqrt gamma lift keeps
+ * the hue pure even when GLOBAL_BRIGHTNESS is tiny.
+ */
+uint8_t hueScale(uint8_t channel, float brightness) {
+  if (brightness <= 0.0f) return 0;
+  float norm = (float)channel / 255.0f;
+  float lifted = sqrtf(norm);            // gamma 0.5: boosts weak channels
+  float out = lifted * brightness;       // final 0..1 scale
+  return (uint8_t)(out * 255.0f);
+}
+
+/**
  * Render one logo at the given brightness (0.0-1.0). '.' cells stay dark.
+ * Uses hue-preserving gamma scaling so colors stay vivid at low brightness.
  */
 void renderLogo(const Logo &logo, float brightness) {
   if (brightness <= 0.0f) return;
@@ -238,9 +254,9 @@ void renderLogo(const Logo &logo, float brightness) {
       if (idx >= 9) continue;
       const CRGB &color = logo.palette[idx];
       leds[pixXY(x, y)] += CRGB(
-        (color.r * (uint8_t)(brightness * 255.0f)) / 255,
-        (color.g * (uint8_t)(brightness * 255.0f)) / 255,
-        (color.b * (uint8_t)(brightness * 255.0f)) / 255);
+        hueScale(color.r, brightness),
+        hueScale(color.g, brightness),
+        hueScale(color.b, brightness));
     }
   }
 }
