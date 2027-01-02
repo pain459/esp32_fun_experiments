@@ -37,7 +37,9 @@ mirrored in `FADE_MS_MIN`/`FADE_MS_MAX`.
 
 ## Behavior (same as firefly_v2)
 
-- IDLE 3–12 s with ±30% variation; FLASH 120–600 ms; 10% double-blinks
+- IDLE 4–15 s drawn by a custom per-flash randomizer (fresh entropy each
+  flash, 15% chance of an extra-long rest); hard floor 4 s between flashes;
+  FLASH 120–600 ms; 10% double-blinks (gap 4–5.5 s)
 - Swarm bursts every 40–50 s (2–3 flies, staggered ripple)
 - Max 1 of the 64 LEDs lit at a time (1 fly = 1 pixel)
 - Random vivid hue per fly; no two flies side by side (Chebyshev ≥ 2)
@@ -49,8 +51,23 @@ mirrored in `FADE_MS_MIN`/`FADE_MS_MAX`.
 ## Installation
 
 ```bash
-pio run --target upload          # uses upload_port=/dev/ttyACM0 from platformio.ini
+pio run --target upload          # first flash MUST be over USB (upload_port=/dev/ttyACM0)
 ```
+
+## OTA — wireless firmware updates
+
+The board joins Wi-Fi at boot (credentials in `include/wifi_secrets.h`,
+gitignored; template: `wifi_secrets.h.example`) and listens for ArduinoOTA
+on port 3232. The board's IP is printed on the USB serial at boot.
+
+Reserved IP on the bench network: **192.168.68.61**
+
+```bash
+pio run -t upload --upload-port 192.168.68.61     # wireless update
+pio run -t upload --upload-port firefly-c3.local  # mDNS (if your host resolves .local)
+```
+
+USB remains the fallback if Wi-Fi is ever unreachable.
 
 ## Configuration
 

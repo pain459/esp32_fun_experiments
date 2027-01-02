@@ -1,3 +1,6 @@
+# WiFi/OTA credentials — never commit (template: wifi_secrets.h.example)
+include/wifi_secrets.h
+
 # PlatformIO build files
 .pio/
 .pioenvs/
@@ -14,6 +17,8 @@
 
 # Packages #
 ############
+# it's better to unpack these files and commit the raw source
+# git has its own built in compression methods
 *.7z
 *.dmg
 *.gz

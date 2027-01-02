@@ -54,6 +54,9 @@
 #include <Arduino.h>
 #include <esp_random.h>
 #include <FastLED.h>
+#include <WiFi.h>
+#include <ArduinoOTA.h>
+#include "wifi_secrets.h"   // WIFI_SSID / WIFI_PASS / OTA_HOSTNAME (gitignored)
 
 // ============================================================================
 // CONFIGURATION - Tunable Constants
@@ -87,15 +90,18 @@ const uint16_t CHARGE_MAX_MS = 600;
 const uint8_t CHARGE_VARIATION_PERCENT = 30;  // Randomize +/-30% - wide randomization
 
 // Idle rest duration between flashes (milliseconds) - natural fireflies
-// rest for many seconds between signals; wide range keeps the floor organic
-const uint16_t IDLE_MIN_MS = 3000;
-const uint16_t IDLE_MAX_MS = 12000;
-const uint8_t IDLE_VARIATION_PERCENT = 30;    // Randomize +/-30%
+// rest for many seconds between signals; ranges increased per user request
+// for a more graceful, unhurried look
+const uint16_t IDLE_MIN_MS = 4000;
+const uint16_t IDLE_MAX_MS = 15000;
 
-// Double-blink probability and timing
+// HARD FLOOR: no inter-flash gap below this (user requirement: >= 4 s)
+const uint16_t MIN_INTERFLASH_MS = 4000;
+
+// Double-blink probability and timing (gap between the two pulses >= 4 s)
 const uint8_t DOUBLE_BLINK_PROBABILITY = 10;  // percentage (0-100)
-const uint16_t DOUBLE_BLINK_GAP_MIN_MS = 300;
-const uint16_t DOUBLE_BLINK_GAP_MAX_MS = 800;
+const uint16_t DOUBLE_BLINK_GAP_MIN_MS = 4000;
+const uint16_t DOUBLE_BLINK_GAP_MAX_MS = 5500;
 
 // Colorful fireflies: each firefly gets a random hue at boot (full RGB
 // spectrum). Saturation floor keeps them vivid, not pastel.
@@ -240,6 +246,25 @@ uint16_t varyTiming(uint16_t baseValue, uint8_t variationPercent) {
 }
 
 /**
+ * CUSTOM PER-FLASH RANDOMIZER: draws this flash's inter-flash delay with
+ * FRESH hardware entropy on every call — the delay is never reused between
+ * flashes. Shape: uniform base range, plus a 15% chance of an extra-long
+ * rest (natural fireflies pause irregularly). HARD FLOOR: the result is
+ * never below MIN_INTERFLASH_MS (4 s), per user requirement.
+ */
+uint16_t nextFlashDelay() {
+  uint32_t roll = esp_random();
+  uint16_t span = IDLE_MAX_MS - IDLE_MIN_MS;
+  uint16_t delay = IDLE_MIN_MS + (uint16_t)(roll % span);
+  // Occasional long rest: natural fireflies don't keep a steady cadence
+  if ((roll >> 16) % 100 < 15) {
+    delay += randomRange(2000, 8000);
+  }
+  if (delay < MIN_INTERFLASH_MS) delay = MIN_INTERFLASH_MS;
+  return delay;
+}
+
+/**
  * Clear the whole buffer.
  */
 void clearAll() {
@@ -268,6 +293,7 @@ struct Firefly {
   float phase;               // sync oscillator phase (0..1, flashes at >= 1)
   FireflyState state;
   unsigned long stateStartTime;
+  unsigned long lastFlashStartMs; // when this fly last began flashing (floor check)
   uint16_t chargeDuration;
   uint16_t idleDuration;
   bool willDoubleBlink;
@@ -298,8 +324,9 @@ void rollTimings(Firefly &fly) {
   uint16_t baseCharge = randomRange(CHARGE_MIN_MS, CHARGE_MAX_MS);
   fly.chargeDuration = varyTiming(baseCharge, CHARGE_VARIATION_PERCENT);
 
-  uint16_t baseIdle = randomRange(IDLE_MIN_MS, IDLE_MAX_MS);
-  fly.idleDuration = varyTiming(baseIdle, IDLE_VARIATION_PERCENT);
+  // Custom per-flash randomizer: FRESH entropy for every flash, never
+  // reused; hard floor MIN_INTERFLASH_MS (1 s) between flashes
+  fly.idleDuration = nextFlashDelay();
 
   fly.willDoubleBlink = (esp_random() % 100) < DOUBLE_BLINK_PROBABILITY;
   fly.doubleBlinkGap = randomRange(DOUBLE_BLINK_GAP_MIN_MS, DOUBLE_BLINK_GAP_MAX_MS);
@@ -371,9 +398,10 @@ void initFirefly(uint8_t index) {
   Firefly &fly = fireflies[index];
   fly.brightness = 0.0f;
   fly.state = IDLE;
-  // Wide stagger across the full idle range so boot-up looks organic,
-  // with the fireflies surfacing at naturalistic spread-out moments
-  fly.stateStartTime = millis() + randomRange(500, IDLE_MAX_MS);
+  // Wide stagger across the idle range so boot-up looks organic; the first
+  // gap also honors the 4 s minimum (user requirement)
+  fly.stateStartTime = millis() + randomRange(MIN_INTERFLASH_MS, IDLE_MAX_MS);
+  fly.lastFlashStartMs = millis();
   rollTimings(fly);
 }
 
@@ -424,13 +452,17 @@ void updateSwarmBurst(unsigned long now) {
     if (fly.state != SWARM_WAIT) continue;  // already flashing/faded
 
     if (now >= fly.stateStartTime + swarmStaggerDelays[i]) {
-      if (countLitFireflies() < MAX_CONCURRENT_FLIES) {
+      // Swarm bursts fire on their own timer — still honor each fly's
+      // personal minimum inter-flash interval
+      if (countLitFireflies() < MAX_CONCURRENT_FLIES &&
+          now - fly.lastFlashStartMs >= MIN_INTERFLASH_MS) {
         fly.state = CHARGING;
         fly.brightness = (float)fly.peakBrightness / 255.0f;
         fly.stateStartTime = now;
+        fly.lastFlashStartMs = now;
         coupleNeighbors(swarmFireflies[i]);  // swarm flash also couples
       } else {
-        allDone = false;  // cap busy - this member waits for the free slot
+        allDone = false;  // cap busy or floor not passed - wait for next frame
       }
     } else {
       allDone = false;
@@ -526,6 +558,11 @@ void updateFirefly(uint8_t index, unsigned long now, float dt) {
         if (countLitFireflies() >= MAX_CONCURRENT_FLIES) {
           break;  // cap busy — hold phase at 1.0, flash when a slot frees
         }
+        // HARD minimum inter-flash interval: pulse coupling can pull the
+        // phase forward, so re-check the floor at the moment of flashing
+        if (now - fly.lastFlashStartMs < MIN_INTERFLASH_MS) {
+          break;  // hold phase at 1.0 until the floor has passed
+        }
         DEBUG_PRINT("Firefly ");
         DEBUG_PRINT(index);
         DEBUG_PRINT(" flashing\n");
@@ -533,6 +570,7 @@ void updateFirefly(uint8_t index, unsigned long now, float dt) {
         fly.state = CHARGING;
         fly.brightness = (float)fly.peakBrightness / 255.0f;
         fly.stateStartTime = now;
+        fly.lastFlashStartMs = now;
         coupleNeighbors(index);  // this flash couples nearby flies
       }
       break;
@@ -562,12 +600,17 @@ void updateFirefly(uint8_t index, unsigned long now, float dt) {
         if (countLitFireflies() >= MAX_CONCURRENT_FLIES) {
           break;  // Cap still busy - hold the gap and retry next frame
         }
+        // HARD floor re-checked at the moment of flashing (see IDLE case)
+        if (now - fly.lastFlashStartMs < MIN_INTERFLASH_MS) {
+          break;
+        }
         DEBUG_PRINT("Firefly ");
         DEBUG_PRINT(index);
         DEBUG_PRINT(" double-flash\n");
         fly.state = CHARGING;
         fly.brightness = (float)fly.peakBrightness / 255.0f;
         fly.stateStartTime = now;
+        fly.lastFlashStartMs = now;
       }
       break;
 
@@ -584,8 +627,10 @@ void updateFirefly(uint8_t index, unsigned long now, float dt) {
 unsigned long lastFrameMs = 0;
 
 void setup() {
-#if DEBUG_LOG
+  // Always init USB CDC serial (needed for the WiFi/IP status line and any
+  // future runtime logging); DEBUG_LOG only gates the verbose event prints.
   Serial.begin(115200);
+#if DEBUG_LOG
   delay(1000);
   DEBUG_PRINTLN("\n\n=== Fireflies in a Jar v2 ===");
 #endif
@@ -594,6 +639,31 @@ void setup() {
   FastLED.setBrightness(GLOBAL_BRIGHTNESS);
   FastLED.clear(true);
 
+  // Wi-Fi + OTA: connect (capped wait so boot never hangs), then expose
+  // the ArduinoOTA port for wireless firmware updates. The first flash
+  // must be over USB; later updates can use:
+  //   pio run -t upload --upload-port <OTA_HOSTNAME>.local
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  {
+    unsigned long wifiStart = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - wifiStart < 15000) {
+      delay(250);
+    }
+  }
+
+  // Report connectivity + IP on the native USB serial so OTA targets can
+  // be found deterministically (mDNS .local may not resolve on every host)
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.printf("WiFi connected, IP: %s\n", WiFi.localIP().toString().c_str());
+  } else {
+    Serial.println("WiFi not connected (check wifi_secrets.h)");
+  }
+
+  ArduinoOTA.setHostname(OTA_HOSTNAME);
+  ArduinoOTA.onStart([]() { FastLED.clear(true); });
+  ArduinoOTA.begin();
+
   placeFireflies();
   for (uint8_t i = 0; i < NUM_FIREFLIES; i++) initFirefly(i);
   scheduleNextSwarm();
@@ -601,6 +671,8 @@ void setup() {
 }
 
 void loop() {
+  ArduinoOTA.handle();
+
   unsigned long now = millis();
 
   // Frame-rate limiter
