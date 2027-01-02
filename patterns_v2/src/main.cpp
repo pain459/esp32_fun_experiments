@@ -2,7 +2,8 @@
  * Patterns v2 - ESP32-WROOM-32 + WS2812B-64 (8x8 LED matrix)
  *
  * Nostalgia logo parade: classic 8-bit pixel-art logos displayed one after
- * another on the 8x8 matrix in random order, with fade transitions.
+ * another on the 8x8 matrix in shuffled bag order, with smooth fade-in /
+ * fade-out transitions and subtle 2-frame animations.
  *
  * Hardware: WS2812B-64 panel (8x8 matrix, 64 addressable LEDs)
  * Data GPIO: 27 (configurable below)
@@ -12,25 +13,6 @@
  *   Matrix 5V -> 5V supply (4A+ recommended for full white)
  *   Matrix GND -> supply GND (common ground with ESP32)
  *   Optional: 470-1000 uF capacitor across the 5V/GND rails near the matrix.
- *
- * Sprites (each 8x8, '.' = off, digits = palette colors):
- *   1. PAC-MAN        (yellow)
- *   2. SPACE INVADER  (green)
- *   3. MUSHROOM 1-UP  (red/white/tan)
- *   4. POKE BALL      (red/black/white)
- *   5. CREEPER FACE   (green/black)
- *   6. TRIFORCE       (gold)
- *   7. HEART          (red)
- *   8. STAR           (yellow)
- *   9. RING           (gold)
- *  10. TETRIS T       (purple)
- *
- * Key Techniques:
- * - Sprites stored as flash string arrays (8 chars per row) with a per-logo
- *   palette; '.' clears, digits index the palette.
- * - Random order: next logo is always a different random pick (esp_random).
- * - Fade transitions: hold, fade out, swap — no hard cuts.
- * - Fully non-blocking millis() timing; row-sweep startup self-test.
  */
 
 #include <Arduino.h>
@@ -41,26 +23,28 @@
 // CONFIGURATION - Tunable Constants
 // ============================================================================
 
-// Data pin driving the WS2812B matrix (safe GPIO for ESP32-WROOM-32)
 #define DATA_PIN 27
 
-// Matrix geometry. WS2812B-64 panels are 8x8 with serpentine wiring
-// (row 0 left->right, row 1 right->left, ...). Set SERPENTINE_LAYOUT to
-// false only if your panel is wired row-major.
 const uint8_t GRID_W = 8;
 const uint8_t GRID_H = 8;
 const bool SERPENTINE_LAYOUT = true;
 
-// Global brightness cap (0-255). User preference: 2 — barely-there ambient
-// glow, "supposed to be enjoyed".
+// Global brightness cap (0-255). Barely-there ambient glow.
 const uint8_t GLOBAL_BRIGHTNESS = 2;
 
-// Display timing: how long each logo is held, and the fade-out length
-const uint16_t LOGO_HOLD_MS = 3500;
-const uint16_t LOGO_FADE_MS = 450;
+// Render loop cadence (~60 FPS). Gives FastLED temporal dithering time to work.
+const uint16_t FRAME_INTERVAL_MS = 16;
+
+// Display timing
+const uint16_t LOGO_FADE_IN_MS  = 500;
+const uint16_t LOGO_HOLD_MS     = 3500;
+const uint16_t LOGO_FADE_OUT_MS = 500;
+
+// Idle animation toggle speed during HOLDING (ms per frame)
+const uint16_t ANIM_FRAME_MS = 450;
 
 // Startup self-test: per-row sweep timing
-const uint16_t SELFTEST_ROW_MS = 60;
+const uint16_t SELFTEST_ROW_MS = 45;
 
 // Debug logging (set to 1 to enable, 0 to disable)
 #define DEBUG_LOG 0
@@ -80,10 +64,6 @@ const uint16_t SELFTEST_ROW_MS = 60;
 const uint16_t NUM_LEDS = GRID_W * GRID_H;
 CRGB leds[NUM_LEDS];
 
-/**
- * Map (x, y) grid coordinates to the physical LED index.
- * Serpentine panels alternate row direction so each row reverses.
- */
 uint16_t pixXY(uint8_t x, uint8_t y) {
   if (SERPENTINE_LAYOUT && (y & 1)) {
     return (uint16_t)(y * GRID_W + (GRID_W - 1 - x));
@@ -91,36 +71,46 @@ uint16_t pixXY(uint8_t x, uint8_t y) {
   return (uint16_t)(y * GRID_W + x);
 }
 
-/**
- * Clear the whole buffer.
- */
 void clearAll() {
-  for (uint16_t i = 0; i < NUM_LEDS; i++) leds[i] = CRGB::Black;
+  fill_solid(leds, NUM_LEDS, CRGB::Black);
 }
 
 // ============================================================================
-// NOSTALGIA SPRITES - 8x8 pixel art, '.' = off, digits = palette index
+// NOSTALGIA SPRITES - 8x8 pixel art, '.' = off, '1'..'4' = palette index
+// Each logo supports an optional second animation frame (frameB).
+// Set hasAnim = false if frameA is static.
 // ============================================================================
 
 struct Logo {
   const char *name;
-  const char *rows[8];   // 8 strings of 8 chars each
-  CRGB palette[9];       // palette[0] = '1', palette[8] = '9'
+  bool hasAnim;
+  const char *frameA[8];
+  const char *frameB[8];
+  CRGB palette[4]; // palette[0] = '1' .. palette[3] = '4'
 };
 
 const Logo LOGOS[] = {
-  { "pacman", {
+  { "pacman", true, {
       "..1111..",
       ".111111.",
       "1111111.",
       "111111..",
       "111111..",
       "1111111.",
+      ".111111.",
+      "..1111..",
+    }, {
+      "..1111..",
+      ".111111.",
+      "11111111",
+      "11111111",
+      "11111111",
+      "11111111",
       ".111111.",
       "..1111..",
     }, { CRGB(255, 255, 0) } },
 
-  { "space_invader", {
+  { "space_invader", true, {
       "..1..1..",
       "...11...",
       "..1111..",
@@ -129,9 +119,18 @@ const Logo LOGOS[] = {
       "1.1111.1",
       "1.1..1.1",
       "..1..1..",
+    }, {
+      "..1..1..",
+      "1..11..1",
+      "1.1111.1",
+      "111..111",
+      ".111111.",
+      "..1111..",
+      ".1....1.",
+      "1......1",
     }, { CRGB(0, 255, 0) } },
 
-  { "mushroom", {
+  { "mushroom", false, {
       "..1111..",
       ".112211.",
       "11111111",
@@ -140,9 +139,9 @@ const Logo LOGOS[] = {
       "...33...",
       "...33...",
       "........",
-    }, { CRGB(255, 0, 0), CRGB(255, 255, 255), CRGB(255, 128, 0) } },
+    }, {}, { CRGB(255, 0, 0), CRGB(255, 255, 255), CRGB(255, 128, 0) } },
 
-  { "pokeball", {
+  { "pokeball", true, {
       "..1111..",
       ".111111.",
       "11111111",
@@ -151,9 +150,18 @@ const Logo LOGOS[] = {
       "33333333",
       ".333333.",
       "..3333..",
-    }, { CRGB(255, 0, 0), CRGB(0, 0, 0), CRGB(255, 255, 255) } },
+    }, {
+      "..1111..",
+      ".111111.",
+      "11111111",
+      "22244222",
+      "33333333",
+      "33333333",
+      ".333333.",
+      "..3333..",
+    }, { CRGB(255, 0, 0), CRGB(0, 0, 0), CRGB(255, 255, 255), CRGB(255, 60, 60) } },
 
-  { "creeper", {
+  { "creeper", false, {
       "11111111",
       "12211221",
       "12211221",
@@ -162,9 +170,9 @@ const Logo LOGOS[] = {
       "11211211",
       "11211211",
       "11111111",
-    }, { CRGB(0, 255, 0), CRGB(0, 0, 0) } },
+    }, {}, { CRGB(0, 255, 0), CRGB(0, 0, 0) } },
 
-  { "triforce", {
+  { "triforce", false, {
       "........",
       "........",
       "...11...",
@@ -173,9 +181,9 @@ const Logo LOGOS[] = {
       "11111111",
       "........",
       "........",
-    }, { CRGB(255, 215, 0) } },
+    }, {}, { CRGB(255, 215, 0) } },
 
-  { "heart", {
+  { "heart", true, {
       "........",
       ".11..11.",
       "11111111",
@@ -184,9 +192,18 @@ const Logo LOGOS[] = {
       "..1111..",
       "...11...",
       "........",
+    }, {
+      "........",
+      "........",
+      "..1..1..",
+      ".111111.",
+      "..1111..",
+      "...11...",
+      "........",
+      "........",
     }, { CRGB(255, 0, 0) } },
 
-  { "star", {
+  { "star", true, {
       "........",
       "...11...",
       "..1111..",
@@ -195,9 +212,18 @@ const Logo LOGOS[] = {
       ".11..11.",
       "1.1..1.1",
       "1......1",
-    }, { CRGB(255, 255, 0) } },
+    }, {
+      "...22...",
+      "...11...",
+      "..1111..",
+      "21111112",
+      "11111111",
+      ".11..11.",
+      "1.1..1.1",
+      "........",
+    }, { CRGB(255, 255, 0), CRGB(255, 255, 200) } },
 
-  { "ring", {
+  { "ring", true, {
       "........",
       "..1111..",
       ".11..11.",
@@ -205,55 +231,102 @@ const Logo LOGOS[] = {
       "11....11",
       ".11..11.",
       "..1111..",
+      "........",
+    }, {
+      "........",
+      "...11...",
+      "..1..1..",
+      "..1..1..",
+      "..1..1..",
+      "..1..1..",
+      "...11...",
       "........",
     }, { CRGB(255, 215, 0) } },
 
-  { "tetris_t", {
+  { "tetris_t", false, {
       "........",
       "........",
-      ".1111...",
-      "..11....",
-      "..11....",
+      "..1111..",
+      "...11...",
+      "...11...",
       "........",
       "........",
       "........",
-    }, { CRGB(170, 0, 255) } },
+    }, {}, { CRGB(170, 0, 255) } },
 };
 
 const uint8_t NUM_LOGOS = sizeof(LOGOS) / sizeof(LOGOS[0]);
+
+// ============================================================================
+// SHUFFLE BAG - Guarantees every logo plays once before any repeats
+// ============================================================================
+
+uint8_t deck[NUM_LOGOS];
+uint8_t deckIdx = NUM_LOGOS;
+
+void shuffleDeck(int16_t avoidFirst) {
+  for (uint8_t i = 0; i < NUM_LOGOS; i++) {
+    deck[i] = i;
+  }
+  for (uint8_t i = NUM_LOGOS - 1; i > 0; i--) {
+    uint8_t j = esp_random() % (i + 1);
+    uint8_t tmp = deck[i];
+    deck[i] = deck[j];
+    deck[j] = tmp;
+  }
+  // Prevent the end of one cycle from matching the start of the next
+  if (avoidFirst >= 0 && deck[0] == (uint8_t)avoidFirst && NUM_LOGOS > 1) {
+    uint8_t swapIdx = 1 + (esp_random() % (NUM_LOGOS - 1));
+    uint8_t tmp = deck[0];
+    deck[0] = deck[swapIdx];
+    deck[swapIdx] = tmp;
+  }
+  deckIdx = 0;
+}
+
+uint8_t drawNextLogo(int16_t current) {
+  if (deckIdx >= NUM_LOGOS) {
+    shuffleDeck(current);
+  }
+  return deck[deckIdx++];
+}
 
 // ============================================================================
 // LOGO RENDERER
 // ============================================================================
 
 /**
- * Scale one channel while preserving its ratio to the pixel's dominant
- * channel. Linear scaling truncates weak channels to 0 at low brightness,
- * shifting hues (yellow -> orange, white -> grey). A sqrt gamma lift keeps
- * the hue pure even when GLOBAL_BRIGHTNESS is tiny.
+ * Hue-preserving gamma scale so colors stay vivid even at GLOBAL_BRIGHTNESS = 2.
  */
 uint8_t hueScale(uint8_t channel, float brightness) {
-  if (brightness <= 0.0f) return 0;
+  if (brightness <= 0.0f || channel == 0) return 0;
   float norm = (float)channel / 255.0f;
-  float lifted = sqrtf(norm);            // gamma 0.5: boosts weak channels
-  float out = lifted * brightness;       // final 0..1 scale
-  return (uint8_t)(out * 255.0f);
+  float lifted = sqrtf(norm);
+  float out = lifted * brightness;
+  return (uint8_t)(out * 255.0f + 0.5f);
 }
 
 /**
- * Render one logo at the given brightness (0.0-1.0). '.' cells stay dark.
- * Uses hue-preserving gamma scaling so colors stay vivid at low brightness.
+ * Smoothstep easing curve for cleaner low-brightness fades.
  */
-void renderLogo(const Logo &logo, float brightness) {
+float smoothStep(float t) {
+  if (t <= 0.0f) return 0.0f;
+  if (t >= 1.0f) return 1.0f;
+  return t * t * (3.0f - 2.0f * t);
+}
+
+void renderLogo(const Logo &logo, float brightness, bool useAltFrame) {
   if (brightness <= 0.0f) return;
+  const char * const *rows = (logo.hasAnim && useAltFrame) ? logo.frameB : logo.frameA;
+
   for (uint8_t y = 0; y < GRID_H; y++) {
     for (uint8_t x = 0; x < GRID_W; x++) {
-      char c = logo.rows[y][x];
+      char c = rows[y][x];
       if (c == '.') continue;
       uint8_t idx = (uint8_t)(c - '1');
-      if (idx >= 9) continue;
+      if (idx >= 4) continue;
       const CRGB &color = logo.palette[idx];
-      leds[pixXY(x, y)] += CRGB(
+      leds[pixXY(x, y)] = CRGB(
         hueScale(color.r, brightness),
         hueScale(color.g, brightness),
         hueScale(color.b, brightness));
@@ -262,10 +335,10 @@ void renderLogo(const Logo &logo, float brightness) {
 }
 
 // ============================================================================
-// DISPLAY ENGINE - hold, fade out, swap to a different random logo
+// DISPLAY ENGINE - fade in, animated hold, fade out, draw next from bag
 // ============================================================================
 
-enum DisplayPhase { HOLDING, FADING_OUT };
+enum DisplayPhase { FADING_IN, HOLDING, FADING_OUT };
 
 struct ParadeState {
   uint8_t current;
@@ -274,50 +347,50 @@ struct ParadeState {
 };
 ParadeState parade;
 
-/**
- * Generate random number in range [min, max] using hardware entropy.
- */
-uint16_t randomRange(uint16_t min, uint16_t max) {
-  if (max <= min) return min;
-  uint32_t range = max - min + 1;
-  return min + (esp_random() % range);
+void startLogo(uint8_t logoIdx, unsigned long now) {
+  parade.current = logoIdx;
+  parade.phase = FADING_IN;
+  parade.phaseStartMs = now;
+  DEBUG_PRINT("Logo: ");
+  DEBUG_PRINTLN(LOGOS[parade.current].name);
 }
 
 void paradeReset() {
-  parade.current = esp_random() % NUM_LOGOS;
-  parade.phase = HOLDING;
-  parade.phaseStartMs = millis();
-  DEBUG_PRINTLN("Logo: ");
-  DEBUG_PRINTLN(LOGOS[parade.current].name);
+  startLogo(drawNextLogo(-1), millis());
 }
 
 void paradeUpdate(unsigned long now) {
   unsigned long elapsed = now - parade.phaseStartMs;
 
   switch (parade.phase) {
-    case HOLDING:
-      renderLogo(LOGOS[parade.current], 1.0f);
+    case FADING_IN: {
+      float t = (float)elapsed / (float)LOGO_FADE_IN_MS;
+      if (t >= 1.0f) {
+        parade.phase = HOLDING;
+        parade.phaseStartMs = now;
+        renderLogo(LOGOS[parade.current], 1.0f, false);
+      } else {
+        renderLogo(LOGOS[parade.current], smoothStep(t), false);
+      }
+      break;
+    }
+
+    case HOLDING: {
+      bool altFrame = ((elapsed / ANIM_FRAME_MS) & 1) != 0;
+      renderLogo(LOGOS[parade.current], 1.0f, altFrame);
       if (elapsed >= LOGO_HOLD_MS) {
         parade.phase = FADING_OUT;
         parade.phaseStartMs = now;
       }
       break;
+    }
 
     case FADING_OUT: {
-      float b = 1.0f - (float)elapsed / (float)LOGO_FADE_MS;
-      if (b <= 0.0f) {
-        // Swap to a different random logo and hold it
-        uint8_t next;
-        do {
-          next = esp_random() % NUM_LOGOS;
-        } while (next == parade.current);
-        parade.current = next;
-        parade.phase = HOLDING;
-        parade.phaseStartMs = now;
-        DEBUG_PRINTLN("Logo: ");
-        DEBUG_PRINTLN(LOGOS[parade.current].name);
+      float t = 1.0f - ((float)elapsed / (float)LOGO_FADE_OUT_MS);
+      if (t <= 0.0f) {
+        startLogo(drawNextLogo(parade.current), now);
       } else {
-        renderLogo(LOGOS[parade.current], b);
+        renderLogo(LOGOS[parade.current], smoothStep(t), false);
       }
       break;
     }
@@ -328,30 +401,31 @@ void paradeUpdate(unsigned long now) {
 // STARTUP SELF-TEST
 // ============================================================================
 
-/**
- * Row-by-row white sweep to verify all 64 LEDs and the data line.
- */
 void runSelfTest() {
   DEBUG_PRINTLN("Patterns v2 - Starting Self-Test");
-  DEBUG_PRINTLN("Sweeping all 64 LEDs row by row...");
+  const CRGB testColors[] = { CRGB::Red, CRGB::Green, CRGB::Blue };
 
-  for (uint8_t y = 0; y < GRID_H; y++) {
-    for (uint8_t x = 0; x < GRID_W; x++) {
-      leds[pixXY(x, y)] = CRGB::White;
+  for (uint8_t c = 0; c < 3; c++) {
+    clearAll();
+    for (uint8_t y = 0; y < GRID_H; y++) {
+      for (uint8_t x = 0; x < GRID_W; x++) {
+        leds[pixXY(x, y)] = testColors[c];
+      }
+      FastLED.show();
+      delay(SELFTEST_ROW_MS);
     }
-    FastLED.show();
-    delay(SELFTEST_ROW_MS);  // Blocking delay OK in self-test
   }
 
   clearAll();
   FastLED.show();
   DEBUG_PRINTLN("Self-test complete!");
-  DEBUG_PRINTLN("Logo parade starting...\n");
 }
 
 // ============================================================================
 // ARDUINO SETUP & LOOP
 // ============================================================================
+
+unsigned long lastFrameMs = 0;
 
 void setup() {
 #if DEBUG_LOG
@@ -362,6 +436,7 @@ void setup() {
 
   FastLED.addLeds<WS2812B, DATA_PIN, GRB>(leds, NUM_LEDS);
   FastLED.setBrightness(GLOBAL_BRIGHTNESS);
+  FastLED.setDither(1);
   FastLED.clear(true);
 
   runSelfTest();
@@ -369,9 +444,11 @@ void setup() {
 }
 
 void loop() {
-  clearAll();
-  paradeUpdate(millis());
-  FastLED.show();
-
-  // No delay() - fully non-blocking!
+  unsigned long now = millis();
+  if (now - lastFrameMs >= FRAME_INTERVAL_MS) {
+    lastFrameMs = now;
+    clearAll();
+    paradeUpdate(now);
+    FastLED.show();
+  }
 }

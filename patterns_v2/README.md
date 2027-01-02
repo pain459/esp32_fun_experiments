@@ -1,8 +1,9 @@
 # Patterns v2 - Nostalgia Logo Parade
 
-Classic 8-bit pixel-art logos displayed **one after another in random order**
-on the 8×8 WS2812B matrix — with smooth fade transitions between them.
-Pure nostalgia, no music sync needed.
+Classic 8-bit pixel-art logos displayed **one after another in shuffled-bag
+order** on the 8×8 WS2812B matrix — every logo appears exactly once per
+cycle, with smooth fade-in/fade-out transitions (smoothstep easing) and
+subtle 2-frame idle animations. Pure nostalgia, no music sync needed.
 
 **Configured for ESP32-WROOM-32 (DevKit) + FastLED driver.**
 
@@ -30,9 +31,10 @@ Plus a 470–1000µF capacitor across the 5V/GND rails near the matrix.
 
 ## The Parade
 
-Ten logos, each held ~3.5 s, faded out (~0.45 s), then a **different random
-logo** takes the floor — `esp_random()` picks the next, never repeating the
-current one:
+Ten logos, each faded in (~0.5 s), held ~3.5 s with a subtle idle animation,
+faded out (~0.5 s), then the next from a **Fisher-Yates shuffle bag** —
+every logo plays exactly once per cycle in random order, and the cycle
+boundary never repeats the same logo twice in a row:
 
 | # | Logo | Colors |
 |---|------|--------|
@@ -74,9 +76,11 @@ pixel rows and palette.
 
 ```cpp
 #define DATA_PIN 27
-const uint8_t GLOBAL_BRIGHTNESS = 110;  // current cap
+const uint8_t GLOBAL_BRIGHTNESS = 2;    // user preference: dim ambient glow
+const uint16_t LOGO_FADE_IN_MS = 500;   // fade-in length
 const uint16_t LOGO_HOLD_MS = 3500;     // how long each logo stays up
-const uint16_t LOGO_FADE_MS = 450;      // fade-out transition length
+const uint16_t LOGO_FADE_OUT_MS = 500;  // fade-out length
+const uint16_t ANIM_FRAME_MS = 450;     // idle animation frame rate
 ```
 
 ## Debug Mode
@@ -88,8 +92,9 @@ Serial Monitor at 115200 prints each logo as it takes the floor.
 
 ## Startup Self-Test
 
-Row-by-row white sweep across all 64 LEDs — visual confirmation that every
-LED and the data line work.
+Row-by-row sweep in **R, G, and B** — visual confirmation that every LED
+sub-channel and the data line work. (At `GLOBAL_BRIGHTNESS = 2` the sweep is
+very faint by design.)
 
 ## Notes
 
